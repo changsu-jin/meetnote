@@ -1,0 +1,53 @@
+syntax = "proto3";
+
+package purpleauth.session.v1;
+
+option go_package = "purpleauth/api/gen/session/v1;sessionv1";
+option java_package = "com.purpleauth.session.v1";
+option java_multiple_files = true;
+
+service SessionService {
+  // Exchange one-time authorization code for app session token
+  rpc ExchangeCode(ExchangeCodeRequest) returns (ExchangeCodeResponse);
+
+  // Validate session + extend idle timeout (called on every protected request)
+  rpc CheckAndExtend(CheckAndExtendRequest) returns (CheckAndExtendResponse);
+
+  // Terminate app session (optional for PoC)
+  rpc Logout(LogoutRequest) returns (LogoutResponse);
+}
+
+message ExchangeCodeRequest {
+  string code = 1;
+  string client_id = 2;
+  string client_secret = 3;
+  string redirect_uri = 4;
+}
+
+message ExchangeCodeResponse {
+  string app_session_token = 1;
+  string user_id = 2;
+  string app_id = 3;
+  map<string, string> claims = 4;
+}
+
+message CheckAndExtendRequest {
+  string app_id = 1;
+  string app_session_token = 2;
+}
+
+message CheckAndExtendResponse {
+  bool valid = 1;
+  string user_id = 2;
+  map<string, string> claims = 3;
+  string denial_reason = 4;
+}
+
+message LogoutRequest {
+  string app_id = 1;
+  string app_session_token = 2;
+}
+
+message LogoutResponse {
+  bool success = 1;
+}

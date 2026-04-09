@@ -101,14 +101,26 @@ export class MeetNoteSidePanel extends ItemView {
 		titleEl.createEl("span", { text: " MeetNote " });
 		titleEl.createEl("span", { text: `v${this.plugin.manifest.version}`, cls: "meetnote-version" });
 
-		const headerActions = headerRow.createDiv({ cls: "meetnote-header-actions" });
+		const headerRight = headerRow.createDiv({ cls: "meetnote-header-right" });
+		const headerActions = headerRight.createDiv({ cls: "meetnote-header-actions" });
 
 		const serverOnline = await this.checkServerHealth();
-		const statusLabel = serverOnline ? `● ${this.getServerLabel()}` : "● 오프라인";
-		headerActions.createEl("span", {
-			text: statusLabel,
-			cls: serverOnline ? "meetnote-status-dot-online" : "meetnote-status-dot-offline",
-		});
+		const ssoEnabledForStatus = serverOnline ? await this.plugin.ssoAuth.isSSOEnabled() : false;
+		const ssoLoggedInForStatus = !ssoEnabledForStatus || !!this.plugin.settings.ssoUserId;
+
+		let statusLabel: string;
+		let statusCls: string;
+		if (!serverOnline) {
+			statusLabel = "● 오프라인";
+			statusCls = "meetnote-status-dot-offline";
+		} else if (!ssoLoggedInForStatus) {
+			statusLabel = "● 로그인 필요";
+			statusCls = "meetnote-status-dot-offline";
+		} else {
+			statusLabel = `● ${this.getServerLabel()}`;
+			statusCls = "meetnote-status-dot-online";
+		}
+		headerActions.createEl("span", { text: statusLabel, cls: statusCls });
 
 		if (serverOnline) {
 			// Record button
@@ -124,7 +136,22 @@ export class MeetNoteSidePanel extends ItemView {
 				);
 				setTimeout(() => this.render(), 1000);
 			});
+		}
 
+		// SSO user info row (only if SSO is enabled on server and logged in)
+		const ssoEnabled = ssoEnabledForStatus;
+		const ssoLoggedIn = ssoLoggedInForStatus;
+		if (serverOnline && ssoEnabled && ssoLoggedIn) {
+			const userId = this.plugin.settings.ssoUserId;
+			const ssoRow = headerRight.createDiv({ cls: "meetnote-sso-row" });
+			ssoRow.createEl("span", { text: userId, cls: "meetnote-sso-user" });
+			const logoutBtn = ssoRow.createEl("button", {
+				text: "로그아웃",
+				cls: "meetnote-header-btn",
+			});
+			logoutBtn.addEventListener("click", async () => {
+				await this.plugin.ssoAuth.logout();
+			});
 		}
 
 		const dashBtn = headerActions.createEl("button", { text: "📊", cls: "meetnote-header-btn", attr: { title: "회의 대시보드" } });
@@ -134,6 +161,24 @@ export class MeetNoteSidePanel extends ItemView {
 
 		const refreshBtn = headerActions.createEl("button", { text: "↻", cls: "meetnote-header-btn" });
 		refreshBtn.addEventListener("click", () => this.render());
+
+		// If SSO is required but not logged in, show login prompt only
+		if (serverOnline && ssoEnabled && !ssoLoggedIn) {
+			const loginPrompt = container.createDiv({ cls: "meetnote-login-prompt" });
+			loginPrompt.createEl("h2", { text: "로그인이 필요합니다", cls: "meetnote-login-title" });
+			loginPrompt.createEl("p", {
+				text: "MeetNote를 사용하려면 SSO 로그인이 필요합니다.",
+				cls: "meetnote-login-desc",
+			});
+			const loginBtn = loginPrompt.createEl("button", {
+				text: "로그인",
+				cls: "mod-cta meetnote-login-btn",
+			});
+			loginBtn.addEventListener("click", async () => {
+				await this.plugin.ssoAuth.login();
+			});
+			return;
+		}
 
 		// ── Recording Queue Section ──
 		let pendingCount = 0;
@@ -1200,11 +1245,26 @@ export class MeetNoteSidePanel extends ItemView {
 	/** Use native fetch instead of Obsidian requestUrl (works offline/no-internet) */
 	private async api(path: string, options?: { method?: string; body?: any }): Promise<any> {
 		const baseUrl = this.getHttpBaseUrl();
+		const headers: Record<string, string> = {};
+		if (options?.body) headers["Content-Type"] = "application/json";
+
+		// Attach SSO token if available
+		const ssoToken = this.plugin.settings.ssoToken;
+		if (ssoToken) headers["Authorization"] = `Bearer ${ssoToken}`;
+
 		const resp = await fetch(`${baseUrl}${path}`, {
 			method: options?.method || "GET",
-			headers: options?.body ? { "Content-Type": "application/json" } : undefined,
+			headers,
 			body: options?.body ? JSON.stringify(options.body) : undefined,
 		});
+
+		// Handle 401 — trigger re-login
+		if (resp.status === 401 && this.plugin.ssoAuth) {
+			new (await import("obsidian")).Notice("세션이 만료되었습니다. 다시 로그인해주세요.");
+			this.plugin.settings.ssoToken = "";
+			await this.plugin.saveSettings();
+		}
+
 		return resp.json();
 	}
 }

@@ -71,12 +71,27 @@ class SecurityConfig:
 
 
 @dataclass(frozen=True)
+class SSOConfig:
+    auth_url: str = ""          # SSO login page URL (browser redirect)
+    server_host: str = ""       # gRPC server host
+    server_port: int = 9100     # gRPC server port
+    client_id: str = ""         # OAuth client ID
+    client_secret: str = ""     # OAuth client secret
+    redirect_uri: str = ""      # OAuth callback URL
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.client_id)
+
+
+@dataclass(frozen=True)
 class AppConfig:
     server: ServerConfig = field(default_factory=ServerConfig)
     whisper: WhisperConfig = field(default_factory=WhisperConfig)
     diarization: DiarizationConfig = field(default_factory=DiarizationConfig)
     speaker_db: SpeakerDBConfig = field(default_factory=SpeakerDBConfig)
     security: SecurityConfig = field(default_factory=SecurityConfig)
+    sso: SSOConfig = field(default_factory=SSOConfig)
     recordings_path: str = "./data/recordings"
 
     API_VERSION: str = "2.0"
@@ -142,6 +157,14 @@ def load_config() -> AppConfig:
             key_path=os.environ.get("ENCRYPTION_KEY_PATH", "./data/meetnote.key"),
             auto_delete_days=int(os.environ.get("AUTO_DELETE_DAYS", "0")),
             audit_log_path=os.environ.get("AUDIT_LOG_PATH", "./data/audit.log"),
+        ),
+        sso=SSOConfig(
+            auth_url=os.environ.get("SSO_AUTH_URL", ""),
+            server_host=os.environ.get("SSO_SERVER_HOST", ""),
+            server_port=int(os.environ.get("SSO_SERVER_PORT", "9100")),
+            client_id=os.environ.get("SSO_CLIENT_ID", ""),
+            client_secret=os.environ.get("SSO_CLIENT_SECRET", ""),
+            redirect_uri=os.environ.get("SSO_REDIRECT_URI", ""),
         ),
         recordings_path=os.environ.get("RECORDINGS_PATH", "./data/recordings"),
     )

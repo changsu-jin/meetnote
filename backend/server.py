@@ -74,6 +74,43 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
         raise HTTPException(status_code=401, detail="Invalid or missing API key")
 
 
+class SSOAuthMiddleware(BaseHTTPMiddleware):
+    """Validate SSO session token on every request via gRPC CheckAndExtend."""
+
+    async def dispatch(self, request: Request, call_next):
+        from fastapi.responses import JSONResponse
+
+        # Skip auth for health check, auth endpoints, and CORS preflight
+        path = request.url.path
+        if path == "/health" or path.startswith("/auth/") or request.method == "OPTIONS":
+            return await call_next(request)
+
+        sso_client = state.sso_client if state else None
+        if not sso_client:
+            return await call_next(request)
+
+        auth = request.headers.get("Authorization", "")
+        if not auth.startswith("Bearer "):
+            return JSONResponse(
+                {"detail": "Missing authentication token"}, status_code=401,
+            )
+
+        token = auth[7:]
+        result = sso_client.check_and_extend(token)
+
+        if not result.valid:
+            return JSONResponse(
+                {"detail": f"Session invalid: {result.denial_reason}"},
+                status_code=401,
+            )
+
+        # Attach user info to request state
+        request.state.user_id = result.user_id
+        request.state.claims = result.claims
+
+        return await call_next(request)
+
+
 # ---------------------------------------------------------------------------
 # Vault file writer
 # ---------------------------------------------------------------------------
@@ -346,6 +383,9 @@ class AppState:
         self.crypto: RecordingCrypto | None = None
         self.searcher: MeetingSearcher | None = None
         self.transcriber_lock = threading.Lock()
+        # SSO
+        self.sso_client: "SSOClient | None" = None
+        self.sso_config: "SSOConfig | None" = None
         # Active sessions (WebSocket → RecordingSession)
         self.sessions: dict[WebSocket, RecordingSession] = {}
 
@@ -420,6 +460,22 @@ async def lifespan(app: FastAPI):
     state.searcher = MeetingSearcher()
     logger.info("Meeting searcher ready.")
 
+    # SSO client
+    if _app_config.sso.enabled:
+        from auth.sso_client import SSOClient
+        state.sso_client = SSOClient(
+            host=_app_config.sso.server_host,
+            port=_app_config.sso.server_port,
+            client_id=_app_config.sso.client_id,
+            client_secret=_app_config.sso.client_secret,
+            redirect_uri=_app_config.sso.redirect_uri,
+        )
+        state.sso_config = _app_config.sso
+        logger.info("SSO authentication enabled (server=%s:%d).",
+                     _app_config.sso.server_host, _app_config.sso.server_port)
+    else:
+        logger.info("SSO not configured — using API_KEY mode.")
+
     # Ensure recordings directory exists
     Path(_app_config.recordings_path).mkdir(parents=True, exist_ok=True)
 
@@ -439,8 +495,11 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="MeetNote Backend", lifespan=lifespan)
 
-# API Key middleware
-app.add_middleware(APIKeyMiddleware)
+# Auth middleware — SSO if configured, otherwise API Key
+if _app_config.sso.enabled:
+    app.add_middleware(SSOAuthMiddleware)
+else:
+    app.add_middleware(APIKeyMiddleware)
 
 _cors_origins = os.environ.get("CORS_ORIGINS", "*").split(",")
 # 기본값 "*"은 개발 편의를 위함. 운영 환경에서는 CORS_ORIGINS 환경변수로 제한 권장.
@@ -475,9 +534,11 @@ set_config(_compat_config)
 from routers.speakers import router as speakers_router
 from routers.email import router as email_router
 from routers.config import router as config_router
+from routers.auth import router as auth_router
 app.include_router(speakers_router)
 app.include_router(email_router)
 app.include_router(config_router)
+app.include_router(auth_router)
 
 
 # ---------------------------------------------------------------------------
@@ -1173,17 +1234,30 @@ async def _ping_loop(ws: WebSocket):
 
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket):
-    # Check API key for WebSocket connections
-    api_key = _app_config.server.api_key
-    if api_key:
-        # Check query parameter or first message for auth
-        token = ws.query_params.get("token", "")
-        if token != api_key:
+    # Authenticate WebSocket connection
+    token = ws.query_params.get("token", "")
+    ws_user_id = ""
+
+    if _app_config.sso.enabled and state.sso_client:
+        # SSO mode: validate session token via gRPC
+        if not token:
+            await ws.close(code=4001, reason="Missing SSO token")
+            return
+        result = state.sso_client.check_and_extend(token)
+        if not result.valid:
+            await ws.close(code=4001, reason=f"SSO session invalid: {result.denial_reason}")
+            return
+        ws_user_id = result.user_id
+    elif _app_config.server.api_key:
+        # API Key mode
+        if token != _app_config.server.api_key:
             await ws.close(code=4001, reason="Invalid API key")
             return
 
     await ws.accept()
     session = state.get_session(ws)
+    if ws_user_id:
+        session._user_id = ws_user_id
     logger.info("WebSocket client connected. Active sessions: %d", len(state.sessions))
 
     ping_task = asyncio.create_task(_ping_loop(ws))

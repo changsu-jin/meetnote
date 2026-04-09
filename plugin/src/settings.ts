@@ -11,6 +11,8 @@ export interface MeetNoteSettings {
 	emailFromAddress: string;
 	gitlabLinkEnabled: boolean;
 	onboardingDone: boolean;
+	ssoToken: string;
+	ssoUserId: string;
 }
 
 export const DEFAULT_SETTINGS: MeetNoteSettings = {
@@ -22,6 +24,8 @@ export const DEFAULT_SETTINGS: MeetNoteSettings = {
 	emailFromAddress: "",
 	gitlabLinkEnabled: true,
 	onboardingDone: false,
+	ssoToken: "",
+	ssoUserId: "",
 };
 
 export class MeetNoteSettingTab extends PluginSettingTab {
