@@ -7,9 +7,9 @@
  * - Speaker mapping UI (register/edit/delete)
  */
 
-import { ItemView, Notice, WorkspaceLeaf, TFile, requestUrl, setIcon } from "obsidian";
+import { ItemView, Modal, Notice, WorkspaceLeaf, TFile, requestUrl, setIcon } from "obsidian";
 import type MeetNotePlugin from "./main";
-import { summarize } from "./summarizer";
+import { summarize, applySummaryToVault, type FinalSegment } from "./summarizer";
 
 export const SIDE_PANEL_VIEW_TYPE = "meetnote-side-panel";
 
@@ -35,6 +35,7 @@ interface SpeakerInfo {
 
 interface LastMeetingSpeaker {
 	speaker_map: Record<string, string>;
+	speaker_email_map?: Record<string, string>;
 	available_labels: string[];
 	wav_path?: string;
 }
@@ -42,7 +43,11 @@ interface LastMeetingSpeaker {
 export class MeetNoteSidePanel extends ItemView {
 	plugin: MeetNotePlugin;
 	private refreshInterval: ReturnType<typeof setInterval> | null = null;
+	private headerRefreshInterval: ReturnType<typeof setInterval> | null = null;
 	private processing = false;
+	// 자동 처리 큐 — 현재 처리 중일 때 추가 클릭은 이 큐에 쌓이고,
+	// processRecording finally에서 다음 항목을 자동으로 꺼내 처리한다.
+	private processingQueue: PendingRecording[] = [];
 	private serverProcess: any = null;
 	private selectedWavPath: string = "";  // WAV path for speaker mapping context
 	private selectedDocName: string = "";  // Document name for display
@@ -74,7 +79,14 @@ export class MeetNoteSidePanel extends ItemView {
 	}
 
 	async onClose(): Promise<void> {
-		// nothing to clean up
+		this.clearHeaderRefresh();
+	}
+
+	private clearHeaderRefresh(): void {
+		if (this.headerRefreshInterval !== null) {
+			clearInterval(this.headerRefreshInterval);
+			this.headerRefreshInterval = null;
+		}
 	}
 
 	async render(): Promise<void> {
@@ -123,13 +135,15 @@ export class MeetNoteSidePanel extends ItemView {
 		headerActions.createEl("span", { text: statusLabel, cls: statusCls });
 
 		if (serverOnline) {
-			// Record button
 			const isRecording = this.plugin.isRecording;
+			const isPaused = this.plugin.isPaused;
+
+			// Record button (lucide icon)
 			const recBtn = headerActions.createEl("button", {
-				text: isRecording ? "⏹" : "🎙",
 				cls: "meetnote-header-btn",
 				attr: { title: isRecording ? "녹음 중지" : "녹음 시작" },
 			});
+			setIcon(recBtn, isRecording ? "square" : "mic");
 			recBtn.addEventListener("click", () => {
 				(this.app as any).commands.executeCommandById(
 					isRecording ? "meetnote:stop-recording" : "meetnote:start-recording"
@@ -138,7 +152,24 @@ export class MeetNoteSidePanel extends ItemView {
 			});
 		}
 
-		// SSO user info row (only if SSO is enabled on server and logged in)
+		// Pause/Resume button (only visible during recording) — master
+		// `if (serverOnline)` 블록 밖이라 plugin 멤버를 직접 참조
+		if (this.plugin.isRecording) {
+			const pauseBtn = headerActions.createEl("button", {
+				cls: "meetnote-header-btn",
+				attr: { title: this.plugin.isPaused ? "녹음 재개" : "녹음 일시중지" },
+			});
+			setIcon(pauseBtn, this.plugin.isPaused ? "play" : "pause");
+			pauseBtn.addEventListener("click", () => {
+				if (this.plugin.isPaused) {
+					this.plugin.resumeRecording();
+				} else {
+					this.plugin.pauseRecording();
+				}
+			});
+		}
+
+		// SSO user info row (only if SSO is enabled on server and logged in) — phase2/auth
 		const ssoEnabled = ssoEnabledForStatus;
 		const ssoLoggedIn = ssoLoggedInForStatus;
 		if (serverOnline && ssoEnabled && ssoLoggedIn) {
@@ -154,15 +185,17 @@ export class MeetNoteSidePanel extends ItemView {
 			});
 		}
 
-		const dashBtn = headerActions.createEl("button", { text: "📊", cls: "meetnote-header-btn", attr: { title: "회의 대시보드" } });
+		const dashBtn = headerActions.createEl("button", { cls: "meetnote-header-btn", attr: { title: "회의 대시보드" } });
+		setIcon(dashBtn, "bar-chart-2");
 		dashBtn.addEventListener("click", () => {
 			(this.app as any).commands.executeCommandById("meetnote:meeting-dashboard");
 		});
 
-		const refreshBtn = headerActions.createEl("button", { text: "↻", cls: "meetnote-header-btn" });
+		const refreshBtn = headerActions.createEl("button", { cls: "meetnote-header-btn", attr: { title: "새로고침" } });
+		setIcon(refreshBtn, "refresh-cw");
 		refreshBtn.addEventListener("click", () => this.render());
 
-		// If SSO is required but not logged in, show login prompt only
+		// SSO 필수인데 미로그인 → 로그인 prompt만 표시 후 return — phase2/auth
 		if (serverOnline && ssoEnabled && !ssoLoggedIn) {
 			const loginPrompt = container.createDiv({ cls: "meetnote-login-prompt" });
 			loginPrompt.createEl("h2", { text: "로그인이 필요합니다", cls: "meetnote-login-title" });
@@ -180,6 +213,74 @@ export class MeetNoteSidePanel extends ItemView {
 			return;
 		}
 
+		// #1: Recording elapsed time display — plugin의 단일 경과시간 소스 사용
+		// (일시중지 시간은 경과에 포함하지 않음 → 상태바와 항상 일치)
+		if (serverOnline && this.plugin.isRecording) {
+			// 녹음 중 + 서버 연결 끊김 → 경고 배너
+			const wsConnected = this.plugin.backendClient?.connected ?? serverOnline;
+			if (!wsConnected) {
+				const warnBanner = headerSection.createDiv({ cls: "meetnote-rec-status meetnote-rec-warn" });
+				warnBanner.createEl("span", {
+					text: "⚠ 서버 연결 끊김 — 오디오 유실 위험. 서버 상태를 확인하세요.",
+				});
+			}
+			const recStatus = headerSection.createDiv({ cls: `meetnote-rec-status ${this.plugin.isPaused ? "" : "meetnote-rec-pulse"}` });
+			const recStatusText = recStatus.createEl("span");
+			const wsConnectedForTimer = this.plugin.backendClient?.connected ?? serverOnline;
+			const updateHeaderTime = () => {
+				const elapsed = Math.floor(this.plugin.getRecordedElapsedMs() / 1000);
+				const mm = String(Math.floor(elapsed / 60)).padStart(2, "0");
+				const ss = String(elapsed % 60).padStart(2, "0");
+				const disconnectMark = wsConnectedForTimer ? "" : " ⚠";
+				recStatusText.setText(this.plugin.isPaused ? `⏸ 일시중지 ${mm}:${ss}${disconnectMark}` : `🔴 녹음 중 ${mm}:${ss}${disconnectMark}`);
+			};
+			updateHeaderTime();
+			// 1초마다 텍스트만 업데이트. 다음 render() 시 이전 타이머는 clearHeaderRefresh로 정리.
+			this.clearHeaderRefresh();
+			if (!this.plugin.isPaused) {
+				this.headerRefreshInterval = setInterval(() => {
+					if (!this.plugin.isRecording || this.plugin.isPaused) {
+						this.clearHeaderRefresh();
+						return;
+					}
+					updateHeaderTime();
+				}, 1000);
+			}
+		} else {
+			this.clearHeaderRefresh();
+		}
+
+		// #3: Server offline banner (single unified message)
+		if (!serverOnline) {
+			const offlineBanner = container.createDiv({ cls: "meetnote-offline-banner" });
+			offlineBanner.createEl("span", { text: "서버에 연결할 수 없습니다. 서버를 시작하고 새로고침하세요." });
+			return; // Don't render sections that require server
+		}
+
+		// #5: Progress section right after header
+		if (this.processing) {
+			const progressSection = container.createDiv({ cls: "meetnote-progress-section" });
+			const queueSuffix = this.processingQueue.length > 0 ? ` (+${this.processingQueue.length}건 대기)` : "";
+			const title = this.processingDocName
+				? `처리 중: ${this.processingDocName}${queueSuffix}`
+				: `처리 중...${queueSuffix}`;
+			progressSection.createEl("h4", { text: title });
+			const stageEl = progressSection.createEl("div", { text: "준비 중...", cls: "meetnote-progress-stage" });
+			const progressBar = progressSection.createDiv({ cls: "meetnote-progress" });
+			const bar = progressBar.createDiv({ cls: "meetnote-progress-bar" });
+			const progressPoller = setInterval(async () => {
+				if (!this.processing) { clearInterval(progressPoller); return; }
+				try {
+					const prog = await this.api("/recordings/progress");
+					if (prog.processing && prog.stage) {
+						stageEl.textContent = `${prog.stage} (${Math.round(prog.percent)}%)`;
+						bar.style.width = `${Math.round(prog.percent)}%`;
+						bar.style.animation = "none";
+					}
+				} catch { /* ignore */ }
+			}, 2000);
+		}
+
 		// ── Recording Queue Section ──
 		let pendingCount = 0;
 		try {
@@ -191,24 +292,26 @@ export class MeetNoteSidePanel extends ItemView {
 			const pendingContent = this.createCollapsibleSection(container, "pending", "대기 중", pendingCount > 0 ? `${pendingCount}` : undefined);
 
 			if (recordings.length === 0) {
-				pendingContent.createEl("p", { text: "대기 중인 녹음이 없습니다.", cls: "meetnote-empty" });
+				const emptyGuide = pendingContent.createDiv({ cls: "meetnote-empty-guide" });
+				const guideBtn = emptyGuide.createEl("button", { cls: "meetnote-guide-btn" });
+				setIcon(guideBtn, "mic");
+				guideBtn.appendText(" 녹음을 시작해보세요");
+				guideBtn.addEventListener("click", () => {
+					(this.app as any).commands.executeCommandById("meetnote:start-recording");
+					setTimeout(() => this.render(), 1000);
+				});
 			} else {
 				const listContainer = pendingContent.createDiv({ cls: "meetnote-recording-list" });
 				for (const rec of recordings) {
 					const item = listContainer.createDiv({ cls: "meetnote-recording-item" });
 
 					const info = item.createDiv({ cls: "meetnote-recording-info" });
-					if (rec.document_name) {
-						const titleEl = info.createEl("a", { text: rec.document_name, cls: "meetnote-recording-title" });
+					const docDisplayName = rec.document_name || rec.filename || new Date(rec.created * 1000).toLocaleDateString("ko-KR");
+					{
+						const titleEl = info.createEl("a", { text: docDisplayName, cls: "meetnote-recording-title" });
 						titleEl.addEventListener("click", async (e) => {
 							e.preventDefault();
-							const docPath = rec.document_path || "";
-							if (docPath) {
-								const file = this.app.vault.getAbstractFileByPath(docPath);
-								if (file) {
-									await this.app.workspace.getLeaf().openFile(file as any);
-								}
-							}
+							await this.openRecordingDocument(rec);
 						});
 					}
 					const date = new Date(rec.created * 1000);
@@ -217,76 +320,101 @@ export class MeetNoteSidePanel extends ItemView {
 					info.createEl("div", { text: `${dateStr} · ${rec.duration_minutes}분 · 예상 처리시간 ~${estMinutes}분`, cls: "meetnote-recording-meta" });
 
 					const btnGroup = item.createDiv({ cls: "meetnote-btn-group" });
-					const btn = btnGroup.createEl("button", { text: "처리", cls: "meetnote-process-btn" });
+					if (rec.document_path) {
+						const continueBtn = btnGroup.createEl("button", { text: "이어 녹음", cls: "meetnote-edit-btn" });
+						continueBtn.addEventListener("click", async () => {
+							await this.plugin.startContinueRecording(rec.path, rec.document_path || "");
+							setTimeout(() => this.render(), 1000);
+						});
+					}
+					// 큐 위치에 따라 버튼 텍스트/상태 결정. 1번째 큐 = "대기 중 #1", 처리 중인 것은 "처리 중..."
+					const queueIdx = this.processingQueue.findIndex((q) => q.path === rec.path);
+					const isProcessingThis = this.processing && this.processingDocName === (rec.document_name || rec.filename);
+					let btnText = "처리";
+					if (isProcessingThis) btnText = "처리 중...";
+					else if (queueIdx >= 0) btnText = `대기 중 #${queueIdx + 1}`;
+					const btn = btnGroup.createEl("button", { text: btnText, cls: "meetnote-process-btn" });
+					if (isProcessingThis || queueIdx >= 0) btn.setAttribute("disabled", "true");
 					btn.addEventListener("click", () => this.processRecording(rec, btn));
 					const delBtn = btnGroup.createEl("button", { text: "삭제", cls: "meetnote-delete-btn" });
-					delBtn.addEventListener("click", async () => {
+					delBtn.addEventListener("click", () => {
 						const docName = rec.document_name || rec.filename;
-						const confirmed = confirm(`"${docName}" 녹음 및 관련 파일을 모두 삭제하시겠습니까?\n\n삭제 대상:\n- 녹음 파일 (WAV)\n- 메타데이터\n- 연결된 마크다운 문서`);
-						if (!confirmed) return;
-						try {
-							await this.api("/recordings/delete", {
-								method: "POST",
-								body: { wav_path: rec.path },
-							});
-							// Delete linked vault document
-							if (rec.document_path) {
-								const file = this.app.vault.getAbstractFileByPath(rec.document_path);
-								if (file) {
-									await this.app.vault.delete(file as any);
+						this.showConfirmModal(
+							`"${docName}" 삭제`,
+							"녹음 파일(WAV), 메타데이터, 연결된 마크다운 문서가 모두 삭제됩니다.",
+							async () => {
+								try {
+									await this.api("/recordings/delete", {
+										method: "POST",
+										body: { wav_path: rec.path },
+									});
+									if (rec.document_path) {
+										const file = this.app.vault.getAbstractFileByPath(rec.document_path);
+										if (file) {
+											await this.app.vault.delete(file as any);
+										}
+									}
+									new Notice(`${docName} 삭제 완료`);
+									await this.render();
+								} catch {
+									new Notice("삭제 실패");
 								}
-							}
-							new Notice(`${docName} 삭제 완료`);
-							await this.render();
-						} catch {
-							new Notice("삭제 실패");
-						}
+							},
+						);
 					});
 				}
 				if (recordings.length > 3) {
-					pendingContent.createEl("div", { text: `↓ ${recordings.length - 3}건 더보기 (스크롤)`, cls: "meetnote-scroll-hint" });
+					listContainer.addClass("meetnote-list-scrollable");
 				}
 			}
 		} catch (err) {
-			container.createEl("p", { text: "서버에 연결할 수 없습니다.", cls: "meetnote-error" });
+			// Server offline handled by banner above
 		}
 
 		// ── Completed Recordings Section ──
 		try {
-			const allResp = await this.api(`/recordings/all?user_id=${encodeURIComponent(this.plugin.settings.emailFromAddress)}`);
+			const userId = this.plugin.settings.emailFromAddress;
+			const allResp = await this.api(`/recordings/all?user_id=${encodeURIComponent(userId)}`);
 			const allRecs: PendingRecording[] = allResp.recordings || [];
 			const completed = allRecs
 				.filter((r) => r.processed)
-				.sort((a, b) => b.created - a.created)
-				.slice(0, 10);
+				.sort((a, b) => b.created - a.created);
+
+			// User-id visibility check: warn if other users' meetings are hidden
+			if (userId) {
+				try {
+					const unfilteredResp = await this.api(`/recordings/all`);
+					const unfilteredRecs = (unfilteredResp.recordings || []) as PendingRecording[];
+					const hidden = unfilteredRecs.length - allRecs.length;
+					if (hidden > 0) {
+						const hint = container.createDiv({ cls: "meetnote-userid-hint" });
+						hint.createEl("span", {
+							text: `다른 발신자 이메일로 만든 녹음 ${hidden}건이 숨겨져 있습니다. 설정의 '발신자 이메일'을 확인하세요.`,
+						});
+					}
+				} catch { /* unfiltered fetch optional */ }
+			}
 
 			if (completed.length > 0) {
 				const completedContent = this.createCollapsibleSection(container, "completed", "최근 회의", `${completed.length}`);
 				const completedList = completedContent.createDiv({ cls: "meetnote-recording-list" });
 				for (const rec of completed) {
-					const item = completedList.createDiv({ cls: "meetnote-recording-item meetnote-completed" });
+					const item = completedList.createDiv({ cls: "meetnote-recording-item" });
 					const info = item.createDiv({ cls: "meetnote-recording-info" });
 
-					if (rec.document_name) {
-						const titleEl = info.createEl("a", { text: rec.document_name, cls: "meetnote-recording-title" });
-						titleEl.addEventListener("click", async (e) => {
-							e.preventDefault();
-							const docPath = rec.document_path || "";
-							if (docPath) {
-								const file = this.app.vault.getAbstractFileByPath(docPath);
-								if (file) {
-									await this.app.workspace.getLeaf().openFile(file as any);
-								}
-							}
-						});
-					}
+					const cDocName = rec.document_name || rec.filename || new Date(rec.created * 1000).toLocaleDateString("ko-KR");
+					const titleEl = info.createEl("a", { text: cDocName, cls: "meetnote-recording-title" });
+					titleEl.addEventListener("click", async (e) => {
+						e.preventDefault();
+						await this.openRecordingDocument(rec);
+					});
 
 					const date = new Date(rec.created * 1000);
 					const dateStr = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")} ${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
-					const statusIcon = (rec.unregistered_speakers && rec.unregistered_speakers > 0) ? "⚠" : "✓";
-					const statusText = (rec.unregistered_speakers && rec.unregistered_speakers > 0)
-						? `${dateStr} · ${rec.duration_minutes}분 ${statusIcon} 미등록 ${rec.unregistered_speakers}명`
-						: `${dateStr} · ${rec.duration_minutes}분 ✓`;
+					const hasUnregistered = rec.unregistered_speakers && rec.unregistered_speakers > 0;
+					const statusText = hasUnregistered
+						? `${dateStr} · ${rec.duration_minutes}분 · ⚠ 미등록 ${rec.unregistered_speakers}명`
+						: `${dateStr} · ${rec.duration_minutes}분 · ✓ 완료`;
 					info.createEl("div", { text: statusText, cls: "meetnote-recording-meta" });
 
 					const btnGroup = item.createDiv({ cls: "meetnote-btn-group" });
@@ -304,52 +432,53 @@ export class MeetNoteSidePanel extends ItemView {
 						await this.render();
 					});
 					const requeueBtn = btnGroup.createEl("button", { text: "재처리", cls: "meetnote-edit-btn" });
-					requeueBtn.addEventListener("click", async () => {
-						const confirmed = confirm("재처리하면 기존 화자 매핑 및 참석자 정보가 초기화됩니다.\n계속하시겠습니까?");
-						if (!confirmed) return;
-						try {
-							await this.api("/recordings/requeue", {
-								method: "POST",
-								body: { wav_path: rec.path },
-							});
-							new Notice("대기 중으로 이동됨");
-							await this.render();
-						} catch {
-							new Notice("이동 실패");
-						}
+					requeueBtn.addEventListener("click", () => {
+						this.showConfirmModal(
+							"재처리 확인",
+							"기존 화자 매핑 및 참석자 정보가 초기화됩니다.",
+							async () => {
+								try {
+									await this.api("/recordings/requeue", {
+										method: "POST",
+										body: { wav_path: rec.path },
+									});
+									new Notice("대기 중으로 이동됨");
+									await this.render();
+								} catch {
+									new Notice("이동 실패");
+								}
+							},
+						);
+					});
+					// 요약 재생성 — STT/화자구분은 건너뛰고 Claude CLI 요약만 다시.
+					// MD의 "## 녹취록" 섹션을 파싱해서 segments 복원 → summarize → applySummaryToVault.
+					// 전체 재처리(40-60초) 대비 빠름(15-30초)이고 화자 등록/수동 참석자/수동 편집 보존.
+					const resummarizeBtn = btnGroup.createEl("button", { text: "요약 재생성", cls: "meetnote-edit-btn" });
+					resummarizeBtn.addEventListener("click", async () => {
+						await this.resummarizeFromDocument(rec, resummarizeBtn);
 					});
 				}
 				if (completed.length > 3) {
-					completedContent.createEl("div", { text: `↓ ${completed.length - 3}건 더보기 (스크롤)`, cls: "meetnote-scroll-hint" });
+					completedList.addClass("meetnote-list-scrollable");
 				}
 			}
 		} catch {
 			// ignore — server might be offline
 		}
 
-		// ── Progress Section ──
-		if (this.processing) {
-			const progressSection = container.createDiv({ cls: "meetnote-progress-section" });
-			const title = this.processingDocName ? `처리 중: ${this.processingDocName}` : "처리 중...";
-			progressSection.createEl("h4", { text: title });
-			const stageEl = progressSection.createEl("div", { text: "준비 중...", cls: "meetnote-progress-stage" });
-			const progressBar = progressSection.createDiv({ cls: "meetnote-progress" });
-			const bar = progressBar.createDiv({ cls: "meetnote-progress-bar" });
-			// Poll and update progress in-place
-			const progressPoller = setInterval(async () => {
-				if (!this.processing) { clearInterval(progressPoller); return; }
-				try {
-					const prog = await this.api("/recordings/progress");
-					if (prog.processing && prog.stage) {
-						stageEl.textContent = `${prog.stage} (${Math.round(prog.percent)}%)`;
-						bar.style.width = `${Math.round(prog.percent)}%`;
-						bar.style.animation = "none";
-					}
-				} catch { /* ignore */ }
-			}, 2000);
+		// ── Speaker Mapping Section (only when a recording is selected and exists) ──
+		if (this.selectedWavPath) {
+			// Verify selected recording still exists on server
+			try {
+				const checkResp = await this.api(`/recordings/all`);
+				const exists = (checkResp.recordings || []).some((r: any) => r.path === this.selectedWavPath);
+				if (!exists) {
+					this.selectedWavPath = "";
+					this.selectedDocName = "";
+				}
+			} catch { /* ignore */ }
 		}
-
-		// ── Speaker Mapping Section (document-specific) ──
+		if (this.selectedWavPath) {
 		const speakerContent = this.createCollapsibleSection(container, "speakers", "회의 참석자");
 
 		if (this.cachedNames.length === 0) {
@@ -357,7 +486,7 @@ export class MeetNoteSidePanel extends ItemView {
 		}
 
 		try {
-			if (this.selectedWavPath) {
+			{
 				if (this.selectedDocName) {
 					speakerContent.createEl("div", { text: `📋 ${this.selectedDocName}`, cls: "meetnote-speaker-context" });
 				}
@@ -457,9 +586,17 @@ export class MeetNoteSidePanel extends ItemView {
 								count++;
 							} catch { /* skip */ }
 						}
-						// Server handles meta + document + DB update atomically
-						if (count > 0) { new Notice(`${count}명 처리 완료!`); await this.render(); }
-						else { new Notice("변경할 이름을 입력하세요."); }
+						if (count > 0) {
+							// 서버의 update_document_speaker는 meta speaker_map의 old_name을 기준으로
+							// 교체하는데, DB 매칭 결과로 meta에 이미 실명이 들어간 경우 old==new → skip되어
+							// 문서의 "화자N" 라벨이 그대로 남는 버그가 있다. 플러그인이 직접 sweep.
+							await this.sweepSpeakerLabelsInDocument(speakerInputs);
+							await this.updateDocumentParticipants();
+							new Notice(`${count}명 처리 완료!`);
+							await this.render();
+						} else {
+							new Notice("변경할 이름을 입력하세요.");
+						}
 					});
 				}
 
@@ -568,11 +705,15 @@ export class MeetNoteSidePanel extends ItemView {
 					});
 				}
 
-			} else {
-				speakerContent.createEl("p", { text: "최근 회의에서 '관리' 버튼을 눌러주세요.", cls: "meetnote-empty" });
 			}
 
-			// ── Speaker DB Management Section ──
+		} catch (err) {
+			// Server offline handled by banner above
+		}
+		} // end if (this.selectedWavPath)
+
+		// ── Speaker DB Management Section (always visible) ──
+		try {
 			const allSpeakersResp = await this.api("/speakers");
 			const allDbSpeakers: SpeakerInfo[] = allSpeakersResp || [];
 
@@ -600,15 +741,13 @@ export class MeetNoteSidePanel extends ItemView {
 					const detailParts: string[] = [];
 					if (s.email) detailParts.push(s.email);
 					if (s.last_matched_at) {
-						const d = s.last_matched_at.slice(0, 10);
-						detailParts.push(`최근 매칭 ${d}`);
+						detailParts.push(`최근 매칭 ${s.last_matched_at.slice(0, 10)}`);
 					} else {
 						detailParts.push("매칭 이력 없음");
 					}
 					infoCol.createEl("div", { text: detailParts.join(" · "), cls: "meetnote-db-speaker-detail" });
 
 					const btnCol = row.createDiv({ cls: "meetnote-btn-group" });
-
 					const editBtn = btnCol.createEl("button", { text: "수정", cls: "meetnote-edit-btn" });
 					editBtn.addEventListener("click", () => {
 						infoCol.empty();
@@ -616,38 +755,34 @@ export class MeetNoteSidePanel extends ItemView {
 						const nameInput = inputWrapper.createEl("input", { type: "text", value: s.name, cls: "meetnote-speaker-input" });
 						const emailInput = infoCol.createEl("input", { type: "text", value: s.email || "", placeholder: "이메일", cls: "meetnote-speaker-input" });
 						this.addAutoSuggest(inputWrapper, nameInput, emailInput);
-
 						btnCol.empty();
 						const saveBtn = btnCol.createEl("button", { text: "저장", cls: "meetnote-register-btn" });
 						saveBtn.addEventListener("click", async () => {
 							const newName = nameInput.value.trim();
 							if (!newName) { new Notice("이름을 입력하세요."); return; }
 							try {
-								await this.api(`/speakers/${s.id}`, {
-									method: "PUT",
-									body: { name: newName, email: emailInput.value.trim() },
-								});
+								await this.api(`/speakers/${s.id}`, { method: "PUT", body: { name: newName, email: emailInput.value.trim() } });
 								new Notice(`${newName} 수정 완료`);
 								await this.render();
-							} catch {
-								new Notice("수정 실패");
-							}
+							} catch { new Notice("수정 실패"); }
 						});
 						const cancelBtn = btnCol.createEl("button", { text: "취소", cls: "meetnote-delete-btn" });
-						cancelBtn.addEventListener("click", () => renderSpeakerList(speakers));
+						cancelBtn.addEventListener("click", () => renderSpeakerList(allDbSpeakers));
 					});
 
 					const delBtn = btnCol.createEl("button", { text: "삭제", cls: "meetnote-delete-btn" });
-					delBtn.addEventListener("click", async () => {
-						const confirmed = confirm(`"${s.name}"을(를) 음성 등록에서 삭제하시겠습니까?\n\n삭제 후 해당 사용자는 다음 회의에서 자동 인식되지 않습니다.`);
-						if (!confirmed) return;
-						try {
-							await this.api(`/speakers/${s.id}`, { method: "DELETE" });
-							new Notice(`${s.name} 삭제됨`);
-							await this.render();
-						} catch {
-							new Notice("삭제 실패");
-						}
+					delBtn.addEventListener("click", () => {
+						this.showConfirmModal(
+							`"${s.name}" 삭제`,
+							"삭제 후 해당 사용자는 다음 회의에서 자동 인식되지 않습니다.",
+							async () => {
+								try {
+									await this.api(`/speakers/${s.id}`, { method: "DELETE" });
+									new Notice(`${s.name} 삭제됨`);
+									await this.render();
+								} catch { new Notice("삭제 실패"); }
+							},
+						);
 					});
 				}
 			};
@@ -664,10 +799,14 @@ export class MeetNoteSidePanel extends ItemView {
 					));
 				}
 			});
-
-		} catch (err) {
-			container.createEl("p", { text: "서버 연결 필요", cls: "meetnote-error" });
+		} catch {
+			// Server offline handled by banner above
 		}
+	}
+
+	private showConfirmModal(title: string, message: string, onConfirm: () => void): void {
+		const modal = new ConfirmModal(this.app, title, message, onConfirm);
+		modal.open();
 	}
 
 	/**
@@ -708,8 +847,18 @@ export class MeetNoteSidePanel extends ItemView {
 	}
 
 	private async processRecording(rec: PendingRecording, btn: HTMLElement): Promise<void> {
+		// 이미 큐에 있거나 현재 처리 중인 녹음이면 중복 추가 방지
+		if (this.processingQueue.some((q) => q.path === rec.path)) {
+			new Notice("이미 대기열에 있습니다.");
+			return;
+		}
 		if (this.processing) {
-			new Notice("다른 회의를 처리 중입니다. 완료 후 다시 시도해주세요.");
+			// 현재 처리 중이면 큐에 추가하고 UI 갱신 (버튼이 "대기 중 #N"으로 바뀜)
+			this.processingQueue.push(rec);
+			new Notice(
+				`대기열 추가: ${rec.document_name || rec.filename} (${this.processingQueue.length}번째)`,
+			);
+			await this.render();
 			return;
 		}
 
@@ -780,75 +929,21 @@ export class MeetNoteSidePanel extends ItemView {
 							await this.writeResultToVault(file as TFile, finalSegments, resp.speaking_stats || []);
 						}
 
-						// Generate summary via Claude CLI
+						// Generate summary via Claude CLI / Ollama, then apply via shared helper.
 						try {
 							this.plugin.statusBar.setProgress("요약 생성 중", 95);
 							if (finalSegments.length > 0) {
 								const result = await summarize(finalSegments);
-								if (result.success && result.summary) {
-									// Replace placeholder sections with actual summary
-									await this.app.vault.process(file as TFile, (content) => {
-										// Extract sections from Claude output
-										const summaryMatch = result.summary.match(/### 요약\n([\s\S]*?)(?=\n### |$)/);
-										const decisionsMatch = result.summary.match(/### 주요 결정사항\n([\s\S]*?)(?=\n### |$)/);
-										const actionsMatch = result.summary.match(/### 액션아이템\n([\s\S]*?)(?=\n### |$)/);
-										const tagsMatch = result.summary.match(/### 태그\n([\s\S]*?)(?=\n### |\n---|$)/);
-
-										let updated = content;
-
-										// Replace each placeholder section
-										if (summaryMatch) {
-											updated = updated.replace(
-												/### 요약\n\n\(요약 생성 중\.\.\.\)/,
-												`### 요약\n${summaryMatch[1].trimEnd()}`
-											);
-										}
-										if (decisionsMatch) {
-											updated = updated.replace(
-												/### 주요 결정사항\n\n\(요약 생성 중\.\.\.\)/,
-												`### 주요 결정사항\n${decisionsMatch[1].trimEnd()}`
-											);
-										}
-										if (actionsMatch) {
-											updated = updated.replace(
-												/### 액션아이템\n\n\(요약 생성 중\.\.\.\)/,
-												`### 액션아이템\n${actionsMatch[1].trimEnd()}`
-											);
-										}
-										if (tagsMatch) {
-											updated = updated.replace(
-												/### 태그\n\n\(요약 생성 중\.\.\.\)/,
-												`### 태그\n${tagsMatch[1].trimEnd()}`
-											);
-										}
-
-										// If no section matches (Claude output format different), replace all placeholders
-										if (updated === content) {
-											updated = updated.replace(
-												/### 요약\n\n\(요약 생성 중\.\.\.\)\n\n### 주요 결정사항\n\n\(요약 생성 중\.\.\.\)\n\n### 액션아이템\n\n\(요약 생성 중\.\.\.\)\n\n### 태그\n\n\(요약 생성 중\.\.\.\)/,
-												result.summary.trim()
-											);
-										}
-
-										return updated;
-									});
-									hasSummary = true;
-								} else if (result.engine === "none") {
-									// Replace placeholders with (없음)
-									await this.app.vault.process(file as TFile, (content) => {
-										return content.replace(/\(요약 생성 중\.\.\.\)/g, "(없음)");
-									});
-									new Notice("Claude CLI가 설치되어 있지 않아 요약을 생략합니다.", 5000);
-								}
+								const applied = await applySummaryToVault(this.app, file as TFile, result);
+								hasSummary = applied.ok;
 							}
 						} catch (err) {
 							console.error("[MeetNote] Summary generation failed:", err);
-							// Replace placeholders with (없음) on error
-							try {
-								await this.app.vault.process(file as TFile, (content) => {
-									return content.replace(/\(요약 생성 중\.\.\.\)/g, "(없음)");
-								});
-							} catch { /* ignore */ }
+							await applySummaryToVault(this.app, file as TFile, {
+								success: false,
+								summary: "",
+								engine: "claude",
+							});
 						}
 
 						// Run tag extraction + related meeting links
@@ -860,7 +955,7 @@ export class MeetNoteSidePanel extends ItemView {
 							if (tagMatch) {
 								const tags = (tagMatch[1].match(/#[\w가-힣]+/g) || []).map((t: string) => t.slice(1));
 								if (tags.length > 0) {
-									writer["activeFile"] = file;
+									writer["activeFile"] = file as TFile;
 									writer["lastTags"] = tags.includes("회의") ? tags : ["회의", ...tags];
 									if (this.plugin.settings.autoLinkEnabled) {
 										linkedCount = await writer.linkRelatedMeetings();
@@ -896,6 +991,12 @@ export class MeetNoteSidePanel extends ItemView {
 			this.processing = false;
 			this.processingDocName = "";
 			await this.render();
+			// 큐에 다음 항목 있으면 자동으로 시작 (render가 버튼을 다시 렌더했으므로
+			// btn 참조는 재사용 불가 — 임시 element로 호출하되 실제 UI는 render가 반영).
+			if (this.processingQueue.length > 0) {
+				const nextRec = this.processingQueue.shift()!;
+				void this.processRecording(nextRec, document.createElement("button"));
+			}
 		}
 	}
 
@@ -915,6 +1016,94 @@ export class MeetNoteSidePanel extends ItemView {
 			this.lastHealthData = null;
 			return false;
 		}
+	}
+
+	/**
+	 * Re-run Claude CLI summary without redoing STT/diarization. Parses the MD
+	 * transcript section to reconstruct segments, then calls summarize +
+	 * applySummaryToVault. Use case: prompt改善 이후 기존 회의 요약만 갱신.
+	 * 전체 재처리(40-60초) 대비 빠름(15-30초) + 화자 등록/수동 참석자/사용자가
+	 * 수동 편집한 transcript 모두 보존.
+	 */
+	private async resummarizeFromDocument(rec: PendingRecording, btn: HTMLElement): Promise<void> {
+		const docPath = rec.document_path || "";
+		if (!docPath) {
+			new Notice("이 녹음에 연결된 회의록이 없습니다.", 5000);
+			return;
+		}
+		const file = this.app.vault.getAbstractFileByPath(docPath);
+		if (!file) {
+			new Notice(`회의록 파일을 찾을 수 없습니다: ${docPath}`, 6000);
+			return;
+		}
+
+		const content = await this.app.vault.read(file as TFile);
+		const segments = this.parseTranscriptSegments(content);
+		if (segments.length === 0) {
+			new Notice("녹취록에서 segments를 찾을 수 없습니다. '## 녹취록' 섹션 형식을 확인해주세요.", 8000);
+			return;
+		}
+
+		const originalText = btn.textContent || "요약 재생성";
+		btn.setText("요약 생성 중...");
+		btn.setAttribute("disabled", "true");
+		try {
+			const result = await summarize(segments);
+			const applied = await applySummaryToVault(this.app, file as TFile, result);
+			if (applied.ok) {
+				new Notice("요약이 재생성됐습니다.", 5000);
+			}
+			// 실패 시 applySummaryToVault 내부에서 이미 Notice + MD placeholder 처리
+		} catch (err) {
+			console.error("[MeetNote] Resummarize failed:", err);
+			new Notice("요약 재생성 중 오류가 발생했습니다.", 8000);
+		} finally {
+			btn.setText(originalText);
+			btn.removeAttribute("disabled");
+		}
+	}
+
+	/**
+	 * Parse the "## 녹취록" section of a meeting MD into FinalSegment[].
+	 * Supported format:
+	 *   ### HH:MM:SS [~ HH:MM:SS]
+	 *   **speaker**: text
+	 */
+	private parseTranscriptSegments(content: string): FinalSegment[] {
+		const transcriptMatch = content.match(/##\s*녹취록\s*\n([\s\S]*?)(?=\n##\s|$)/);
+		if (!transcriptMatch) return [];
+		const body = transcriptMatch[1];
+		const segments: FinalSegment[] = [];
+		// `### HH:MM:SS [~ HH:MM:SS]\n**speaker**: text`
+		const re = /###\s+(\d{1,2}):(\d{2}):(\d{2})(?:\s*~\s*\d{1,2}:\d{2}:\d{2})?\s*\n\*\*(.+?)\*\*:\s*([^\n]+(?:\n(?!###\s|\*\*|##\s)[^\n]+)*)/g;
+		let m: RegExpExecArray | null;
+		while ((m = re.exec(body)) !== null) {
+			const [, h, mm, s, speaker, text] = m;
+			const timestamp = Number(h) * 3600 + Number(mm) * 60 + Number(s);
+			segments.push({ timestamp, speaker: speaker.trim(), text: text.trim() });
+		}
+		return segments;
+	}
+
+	/**
+	 * Open the MD file for a recording entry. If the document_path is empty
+	 * or the file no longer exists in the vault, show a Notice and refresh
+	 * the panel so the stale entry can be reconciled with server state.
+	 */
+	private async openRecordingDocument(rec: PendingRecording): Promise<void> {
+		const docPath = rec.document_path || "";
+		if (!docPath) {
+			new Notice("이 녹음에 연결된 회의록 문서가 없습니다.", 5000);
+			await this.render();
+			return;
+		}
+		const file = this.app.vault.getAbstractFileByPath(docPath);
+		if (!file) {
+			new Notice(`회의록 파일을 찾을 수 없습니다: ${docPath}`, 6000);
+			await this.render();
+			return;
+		}
+		await this.app.workspace.getLeaf().openFile(file as TFile);
 	}
 
 	private getServerLabel(): string {
@@ -1075,6 +1264,41 @@ export class MeetNoteSidePanel extends ItemView {
 			.replace(/\/$/, "");
 	}
 
+	/**
+	 * Batch save 후, 문서에 남아있는 "화자N" 라벨을 등록된 실명으로 일괄 치환.
+	 *
+	 * 서버의 update_document_speaker는 meta speaker_map 기준으로 old/new를 판단하는데,
+	 * DB 매칭 결과로 meta에 이미 실명이 들어간 경우 old==new → skip되어 문서의
+	 * "화자N"이 그대로 남는다. 이를 플러그인에서 직접 보정.
+	 */
+	private async sweepSpeakerLabelsInDocument(
+		speakerInputs: Array<{ label: string; currentName: string; nameInput: HTMLInputElement }>,
+	): Promise<void> {
+		const docPath = await this.getSelectedDocPath();
+		if (!docPath) return;
+		const file = this.app.vault.getAbstractFileByPath(docPath);
+		if (!file) return;
+
+		try {
+			await this.app.vault.process(file as TFile, (content) => {
+				let updated = content;
+				for (const { currentName, nameInput } of speakerInputs) {
+					const newName = nameInput.value.trim();
+					if (!newName || newName === currentName) continue;
+					// currentName이 "화자N"이면: 문서에서 해당 패턴 전체 치환
+					// currentName이 실명이면: 실명 → 새 실명 치환 (reassign 케이스)
+					const escaped = currentName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+					// 화자N(?!\\d) — 화자10이 화자1 매칭에 걸리지 않도록
+					const re = new RegExp(escaped + "(?!\\d)", "g");
+					updated = updated.replace(re, newName);
+				}
+				return updated;
+			});
+		} catch (err) {
+			console.error("[MeetNote] sweepSpeakerLabelsInDocument failed:", err);
+		}
+	}
+
 	/** Update document's participants list from meta (auto + manual) */
 	private async updateDocumentParticipants(): Promise<void> {
 		const docPath = await this.getSelectedDocPath();
@@ -1103,7 +1327,7 @@ export class MeetNoteSidePanel extends ItemView {
 				// Replace participants section
 				const partLines = allParticipants.map((n) => `  - ${n}`).join("\n");
 				if (fm.includes("participants:")) {
-					fm = fm.replace(/participants:\n(?:\s+-\s+.+\n?)*/,
+					fm = fm.replace(/participants:\s*\[?\]?\n(?:\s+-\s+.+\n?)*/,
 						`participants:\n${partLines}\n`);
 				}
 
@@ -1266,5 +1490,38 @@ export class MeetNoteSidePanel extends ItemView {
 		}
 
 		return resp.json();
+	}
+}
+
+class ConfirmModal extends Modal {
+	private title: string;
+	private message: string;
+	private onConfirm: () => void;
+
+	constructor(app: any, title: string, message: string, onConfirm: () => void) {
+		super(app);
+		this.title = title;
+		this.message = message;
+		this.onConfirm = onConfirm;
+	}
+
+	onOpen(): void {
+		const { contentEl } = this;
+		contentEl.createEl("h3", { text: this.title });
+		contentEl.createEl("p", { text: this.message, cls: "meetnote-confirm-message" });
+
+		const btnRow = contentEl.createDiv({ cls: "meetnote-confirm-actions" });
+		const cancelBtn = btnRow.createEl("button", { text: "취소" });
+		cancelBtn.addEventListener("click", () => this.close());
+
+		const confirmBtn = btnRow.createEl("button", { text: "삭제", cls: "mod-warning" });
+		confirmBtn.addEventListener("click", () => {
+			this.close();
+			this.onConfirm();
+		});
+	}
+
+	onClose(): void {
+		this.contentEl.empty();
 	}
 }

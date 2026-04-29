@@ -9,21 +9,44 @@ import { MeetingWriter } from "./writer";
 import { RecorderStatusBar } from "./recorder-view";
 import { MeetNoteSidePanel, SIDE_PANEL_VIEW_TYPE } from "./side-panel";
 import { AudioCapture } from "./audio-capture";
-import { summarize } from "./summarizer";
+import { summarize, applySummaryToVault, parseSummaryText } from "./summarizer";
 import { SSOAuth } from "./auth";
 
 export default class MeetNotePlugin extends Plugin {
 	settings: MeetNoteSettings;
 	isRecording = false;
+	isPaused = false;
 	ribbonIconEl: HTMLElement | null = null;
 	ssoAuth: SSOAuth;
 
-	private backendClient: BackendClient;
+	// Test hooks — exposed for E2E specs (S32~S35, S38) + happy-path verification
+	readonly parseSummaryText = parseSummaryText;
+	readonly applySummaryToVault = applySummaryToVault;
+	readonly summarize = summarize;
+
+	// side-panel에서 연결 상태(backendClient.connected)를 읽어 녹음 중 경고 표시에 사용
+	backendClient: BackendClient;
 	private writer: MeetingWriter;
 	private audioCapture: AudioCapture | null = null;
 	statusBar: RecorderStatusBar;
-	private recordingStartTime: Date | null = null;
+	recordingStartTime: number | null = null;
+	// 실제 녹음 경과 시간 (일시중지 시간 제외) — 사이드패널 헤더와 상태바가 모두
+	// 이 값을 읽어 동일한 값을 표시한다. `recordingElapsedMs`는 이전 세그먼트들의
+	// 누적, `recordingSegmentStart`는 현재 실행 중인 세그먼트의 시작 시각.
+	private recordingElapsedMs = 0;
+	private recordingSegmentStart: number | null = null;
 	private _sidePanelRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+
+	/**
+	 * 실제 녹음된 시간(ms). 일시중지된 동안은 증가하지 않는다.
+	 * 사이드패널 헤더/상태바 모두 이 값을 사용하여 표시를 통일한다.
+	 */
+	getRecordedElapsedMs(): number {
+		if (!this.isRecording) return 0;
+		const base = this.recordingElapsedMs;
+		if (this.recordingSegmentStart === null) return base; // paused
+		return base + (Date.now() - this.recordingSegmentStart);
+	}
 
 	async onload() {
 		await this.loadSettings();
@@ -33,6 +56,8 @@ export default class MeetNotePlugin extends Plugin {
 		this.backendClient = new BackendClient(this.settings.serverUrl);
 		this.writer = new MeetingWriter(this.app);
 		this.statusBar = new RecorderStatusBar(this.addStatusBarItem());
+		// 상태바가 plugin의 단일 경과시간 소스를 읽도록 연결
+		this.statusBar.setElapsedProvider(() => this.getRecordedElapsedMs());
 
 		// ── Wire up backend callbacks ──────────────────────────────────
 		this.backendClient
@@ -61,14 +86,19 @@ export default class MeetNotePlugin extends Plugin {
 					const result = await summarize(segments);
 					if (result.success) {
 						summaryText = result.summary;
-					} else if (result.engine === "none") {
-						new Notice("Claude CLI가 설치되어 있지 않아 요약을 생략합니다.", 5000);
+					} else if (result.reason === "no-transcript") {
+						// 녹취 내용이 없으면 조용히 넘어감 — placeholder에 "(녹취 내용 없음)" 이 기록됨
+					} else if (result.reason === "engine-missing" || result.engine === "none") {
+						new Notice("Claude CLI/Ollama가 설치되어 있지 않아 요약을 생략합니다.", 5000);
+					} else {
+						new Notice("요약 생성에 실패했습니다. 콘솔 로그를 확인해주세요.", 8000);
 					}
 				} catch (err) {
 					console.error("[MeetNote] 요약 생성 실패:", err);
+					new Notice("요약 생성 중 오류가 발생했습니다.", 8000);
 				}
 
-				const startTime = this.recordingStartTime ?? new Date();
+				const startTime = this.recordingStartTime ? new Date(this.recordingStartTime) : new Date();
 				const endTime = new Date();
 				await this.writer.writeFinal(segments, startTime, endTime, summaryText, speakingStats);
 
@@ -107,7 +137,7 @@ export default class MeetNotePlugin extends Plugin {
 						const leaves = this.app.workspace.getLeavesOfType(SIDE_PANEL_VIEW_TYPE);
 						if (leaves.length > 0) {
 							const panel = leaves[0].view as MeetNoteSidePanel;
-							panel.render();
+							if (panel && typeof panel.render === "function") panel.render();
 						}
 					}, 500);
 				}
@@ -123,9 +153,32 @@ export default class MeetNotePlugin extends Plugin {
 				this.statusBar.setConnectionStatus(connected);
 				if (connected) {
 					console.log("[MeetNote] 서버에 연결되었습니다.");
+					if (this.isRecording) {
+						// 녹음 중 재연결 — 서버가 재시작됐으면 이전 녹음 세션이 소실됨.
+						// 라이브 전사는 MD에 남아있지만 WAV 오디오는 복구 불가.
+						new Notice(
+							"⚠ 서버 재연결됨 — 녹음 세션이 유실되었을 수 있습니다.\n" +
+							"라이브 전사는 문서에 보존되지만, 오디오(WAV)는 손실 가능.\n" +
+							"중지 버튼을 눌러 현재 상태를 저장하세요.",
+							15000,
+						);
+						console.warn("[MeetNote] 녹음 중 서버 재연결 — 세션 유실 가능");
+					}
 					this.pickupPendingResults();
 				} else {
 					console.log("[MeetNote] 서버 연결이 끊어졌습니다.");
+					if (this.isRecording) {
+						// 녹음 중 연결 끊김 — 즉시 경고.
+						// 오디오 청크가 서버에 전달되지 않으므로 WAV 저장 불가.
+						new Notice(
+							"⚠ 녹음 중 서버 연결 끊김!\n" +
+							"오디오가 서버에 전달되지 않습니다.\n" +
+							"라이브 전사는 문서에 계속 기록되지만, 처리용 WAV는 유실됩니다.\n" +
+							"서버 상태를 확인하세요.",
+							20000,
+						);
+						console.error("[MeetNote] 녹음 중 서버 연결 끊김 — 오디오 유실 위험");
+					}
 				}
 				// Debounced side panel refresh (prevent flicker on reconnect loops)
 				if (this._sidePanelRefreshTimer) clearTimeout(this._sidePanelRefreshTimer);
@@ -133,7 +186,7 @@ export default class MeetNotePlugin extends Plugin {
 					const leaves = this.app.workspace.getLeavesOfType(SIDE_PANEL_VIEW_TYPE);
 					if (leaves.length > 0) {
 						const panel = leaves[0].view as MeetNoteSidePanel;
-						panel.render();
+						if (panel && typeof panel.render === "function") panel.render();
 					}
 				}, 2000);
 			});
@@ -141,19 +194,6 @@ export default class MeetNotePlugin extends Plugin {
 		// ── Connect to backend ─────────────────────────────────────────
 		// Check SSO and trigger login if needed
 		this.checkSSOAndConnect();
-
-		// ── Ribbon icon ────────────────────────────────────────────────
-		this.ribbonIconEl = this.addRibbonIcon(
-			"mic",
-			"MeetNote",
-			() => {
-				if (this.isRecording) {
-					this.stopRecording();
-				} else {
-					this.startRecording();
-				}
-			}
-		);
 
 		// ── Commands ───────────────────────────────────────────────────
 		this.addCommand({
@@ -169,6 +209,30 @@ export default class MeetNotePlugin extends Plugin {
 		});
 
 		this.addCommand({
+			id: "pause-recording",
+			name: "녹음 일시중지",
+			checkCallback: (checking) => {
+				if (this.isRecording && !this.isPaused) {
+					if (!checking) this.pauseRecording();
+					return true;
+				}
+				return false;
+			},
+		});
+
+		this.addCommand({
+			id: "resume-recording",
+			name: "녹음 재개",
+			checkCallback: (checking) => {
+				if (this.isRecording && this.isPaused) {
+					if (!checking) this.resumeRecording();
+					return true;
+				}
+				return false;
+			},
+		});
+
+		this.addCommand({
 			id: "search-meetings",
 			name: "과거 회의 검색",
 			callback: () => this.searchMeetings(),
@@ -180,10 +244,24 @@ export default class MeetNotePlugin extends Plugin {
 			callback: () => this.generateDashboard(),
 		});
 
+
 		// ── File rename sync ───────────────────────────────────────────
 		this.registerEvent(
 			this.app.vault.on("rename", async (file, oldPath) => {
 				if (!file.path.endsWith(".md")) return;
+
+				// 녹음 중에 현재 녹음 중인 파일이 rename되면 backend 활성 session의
+				// document_path/name을 즉시 갱신. 디스크 meta.json은 stop 후 생성되므로
+				// update-meta(아래 호출)는 활성 session에 영향 못 줌. WebSocket으로
+				// in-memory 값을 직접 갱신해야 stop 시점에 새 경로로 meta가 저장된다.
+				if (this.isRecording && this.writer.currentFile === file) {
+					this.backendClient.sendUpdateDocument({
+						document_path: file.path,
+						document_name: (file as TFile).basename,
+					});
+					console.log(`[MeetNote] Active recording renamed: ${oldPath} → ${file.path}`);
+				}
+
 				try {
 					const content = await this.app.vault.cachedRead(file as TFile);
 					if (!content.includes("type: meeting")) return;
@@ -201,6 +279,10 @@ export default class MeetNotePlugin extends Plugin {
 					});
 					if (resp.ok) {
 						console.log("[MeetNote] Meta sync OK:", file.path);
+						const leaves = this.app.workspace.getLeavesOfType(SIDE_PANEL_VIEW_TYPE);
+						for (const leaf of leaves) {
+							(leaf.view as MeetNoteSidePanel).render();
+						}
 					} else {
 						console.warn("[MeetNote] Meta sync failed:", resp.status, await resp.text());
 					}
@@ -229,7 +311,33 @@ export default class MeetNotePlugin extends Plugin {
 			this.showOnboarding();
 		}
 
+		// Layout이 준비된 시점에 ribbon 아이콘 등록 + 사이드 패널 자동 활성화.
+		// onload 본문에서 즉시 등록하면 BRAT의 빠른 disable→enable 시 ribbon이
+		// 사라지는 케이스가 있어, layout ready 후 (필요 시 잔재 제거 후) 등록.
+		this.app.workspace.onLayoutReady(() => {
+			this.registerRibbonIcon();
+			if (this.app.workspace.getLeavesOfType(SIDE_PANEL_VIEW_TYPE).length === 0) {
+				this.activateSidePanel();
+			}
+		});
+
 		console.log("MeetNote plugin loaded");
+	}
+
+	private registerRibbonIcon() {
+		// 잔재 DOM 제거 후 새로 등록 — plugin reload 시 idempotent 보장
+		this.ribbonIconEl?.remove();
+		this.ribbonIconEl = this.addRibbonIcon(
+			"mic",
+			"MeetNote",
+			() => {
+				if (this.isRecording) {
+					this.stopRecording();
+				} else {
+					this.startRecording();
+				}
+			},
+		);
 	}
 
 	async onunload() {
@@ -242,9 +350,48 @@ export default class MeetNotePlugin extends Plugin {
 		}
 		this.backendClient.disconnect();
 		this.statusBar.destroy();
+		// Ribbon DOM 명시 제거 — BRAT의 빠른 disable→enable 시 잔재로 인해
+		// 새 ribbon이 안 보이는 케이스 방지
+		this.ribbonIconEl?.remove();
+		this.ribbonIconEl = null;
 		this.app.workspace.detachLeavesOfType(SIDE_PANEL_VIEW_TYPE);
 		console.log("MeetNote plugin unloaded");
 	}
+
+	/** Start continue recording from an existing pending recording */
+	async startContinueRecording(wavPath: string, docPath: string): Promise<void> {
+		this.continueFromWavPath = wavPath;
+		this.continueFromDocPath = docPath;
+		await this.startRecording();
+	}
+
+	private async createMeetingDocument(): Promise<TFile> {
+		const now = new Date();
+		const yyyy = now.getFullYear();
+		const mm = String(now.getMonth() + 1).padStart(2, "0");
+		const dd = String(now.getDate()).padStart(2, "0");
+		const hh = String(now.getHours()).padStart(2, "0");
+		const mi = String(now.getMinutes()).padStart(2, "0");
+		const ss = String(now.getSeconds()).padStart(2, "0");
+
+		const folder = this.settings.meetingFolder || "meetings";
+		const fileName = `회의_${yyyy}-${mm}-${dd}_${hh}${mi}${ss}.md`;
+		const filePath = `${folder}/${fileName}`;
+
+		// Ensure folder exists
+		const folderObj = this.app.vault.getAbstractFileByPath(folder);
+		if (!folderObj) {
+			await this.app.vault.createFolder(folder);
+		}
+
+		const frontmatter = `---\ntype: meeting\ntags:\n  - 회의\ndate: ${yyyy}-${mm}-${dd}\nparticipants: []\n---\n\n`;
+		const file = await this.app.vault.create(filePath, frontmatter);
+		return file;
+	}
+
+	/** Continue recording option — set by side panel "이어 녹음" */
+	private continueFromWavPath: string = "";
+	private continueFromDocPath: string = "";
 
 	private async startRecording() {
 		if (this.isRecording) {
@@ -257,35 +404,56 @@ export default class MeetNotePlugin extends Plugin {
 			return;
 		}
 
-		// Ensure email is configured (used as user_id)
 		if (!this.settings.emailFromAddress) {
 			new Notice("MeetNote 설정에서 발신자 이메일을 입력해주세요.");
 			return;
 		}
 
-		// Ensure there is an active markdown file
-		const activeFile = this.app.workspace.getActiveFile();
-		if (!activeFile || activeFile.extension !== "md") {
-			new Notice("회의록을 작성할 마크다운 문서를 먼저 열어주세요.");
-			return;
+		let targetFile: TFile;
+
+		if (this.continueFromDocPath) {
+			// "이어 녹음" — 기존 문서 사용
+			const existing = this.app.vault.getAbstractFileByPath(this.continueFromDocPath);
+			if (!existing || !(existing instanceof TFile)) {
+				new Notice("이어 녹음할 문서를 찾을 수 없습니다.");
+				this.continueFromWavPath = "";
+				this.continueFromDocPath = "";
+				return;
+			}
+			targetFile = existing;
+		} else {
+			// 새 문서 자동 생성
+			targetFile = await this.createMeetingDocument();
 		}
 
+		// Open the file
+		await this.app.workspace.getLeaf().openFile(targetFile);
+
 		this.isRecording = true;
-		this.recordingStartTime = new Date();
+		this.recordingStartTime = Date.now();
+		this.recordingElapsedMs = 0;
+		this.recordingSegmentStart = Date.now();
 		this.updateRibbonIcon();
 
-		// Initialize writer with the active file
-		await this.writer.init(activeFile, this.recordingStartTime);
+		// Initialize writer (skips markers if already present)
+		await this.writer.init(targetFile, new Date(this.recordingStartTime));
 
-		// Start status bar timer
 		this.statusBar.startRecording();
 
 		// Send start command to server
-		this.backendClient.sendStart({
-			document_name: activeFile.basename,
-			document_path: activeFile.path,
-			user_id: this.settings.emailFromAddress || require("os").userInfo().username,
-		});
+		const startConfig: Record<string, unknown> = {
+			document_name: targetFile.basename,
+			document_path: targetFile.path,
+			user_id: this.settings.emailFromAddress,
+		};
+		if (this.continueFromWavPath) {
+			startConfig.continue_from = this.continueFromWavPath;
+		}
+		this.backendClient.sendStart(startConfig);
+
+		// Reset continue state
+		this.continueFromWavPath = "";
+		this.continueFromDocPath = "";
 
 		// Start audio capture from local microphone
 		this.audioCapture = new AudioCapture({
@@ -295,6 +463,61 @@ export default class MeetNotePlugin extends Plugin {
 			onError: (message) => {
 				new Notice(`오디오 캡처 오류: ${message}`);
 				console.error("[MeetNote] Audio capture error:", message);
+			},
+			onTrackEnded: () => {
+				// 일부 환경(Electron, pause/resume 전이 등)에서 `track.onended`가
+				// spurious하게 발동한 뒤 track이 곧바로 다시 live로 돌아오는 케이스가
+				// 관측됨 (Playwright 02-recording-flow에서 재현). 1.5초 grace 후
+				// 실제로 트랙이 죽었는지 재확인하고, 그때까지 회복 안 되면 자동 정지.
+				console.warn("[MeetNote] onTrackEnded — re-checking after grace period");
+				setTimeout(() => {
+					if (!this.isRecording) return;
+					if (this.audioCapture?.isTrackAlive()) {
+						console.log("[MeetNote] Track recovered after spurious onended");
+						return;
+					}
+					new Notice(
+						"⚠ 마이크 입력이 중단되었습니다 (장치 분리/권한 해제).\n" +
+						"녹음을 자동으로 정지합니다. 시스템 설정에서 마이크 권한을 확인하세요.",
+						20000,
+					);
+					console.error("[MeetNote] Microphone track ended — auto-stopping recording");
+					if (this.isRecording) this.stopRecording();
+				}, 1500);
+			},
+			onTrackMuted: () => {
+				// OS나 다른 앱이 마이크를 일시적으로 음소거. 해제될 수 있으니 정지는 하지 않음.
+				new Notice(
+					"⚠ 마이크가 일시 음소거되었습니다. 입력이 복귀할 때까지 녹음 내용이 비어있습니다.",
+					10000,
+				);
+				console.warn("[MeetNote] Microphone muted");
+			},
+			onTrackUnmuted: () => {
+				new Notice("마이크 입력이 복귀했습니다.");
+			},
+			onSilence: (consecutive) => {
+				// 연속 무음 30초 이상. 마이크는 살아있으나 실제 소리가 안 들어옴.
+				// 시작 직후 30초 안에 감지되면 abort.
+				const elapsedMs = this.getRecordedElapsedMs();
+				if (elapsedMs < 35_000) {
+					new Notice(
+						"⚠ 녹음이 시작됐지만 마이크 입력이 감지되지 않습니다 (30초간 무음).\n" +
+						"녹음을 자동으로 정지합니다. 마이크 장치와 권한을 확인하세요.",
+						20000,
+					);
+					console.error("[MeetNote] Silent from start — auto-stopping recording");
+					if (this.isRecording) this.stopRecording();
+					return;
+				}
+				// 녹음 중 연속 무음 경고 — 반복적으로 재알림하되 중단하지 않음.
+				const seconds = consecutive * 5;
+				new Notice(
+					`⚠ 마이크 입력이 ${seconds}초째 감지되지 않습니다.\n` +
+					"마이크 연결을 확인하세요. (계속 무음이면 녹음은 무음 WAV로 저장됩니다)",
+					15000,
+				);
+				console.warn(`[MeetNote] Silent for ${seconds}s (${consecutive} consecutive chunks)`);
 			},
 		});
 
@@ -320,6 +543,7 @@ export default class MeetNotePlugin extends Plugin {
 		this.backendClient.sendStop();
 		this.statusBar.stopRecording();
 		this.isRecording = false;
+		this.isPaused = false;
 		this.updateRibbonIcon();
 
 		// Keep live transcription and add notice (will be replaced after processing)
@@ -340,6 +564,8 @@ export default class MeetNotePlugin extends Plugin {
 		}
 		this.writer.reset();
 		this.recordingStartTime = null;
+		this.recordingElapsedMs = 0;
+		this.recordingSegmentStart = null;
 		this.statusBar.setIdle();
 		new Notice("녹음 저장 완료. 사이드 패널에서 후처리를 시작하세요.");
 
@@ -357,11 +583,53 @@ export default class MeetNotePlugin extends Plugin {
 					const leaves = this.app.workspace.getLeavesOfType(SIDE_PANEL_VIEW_TYPE);
 					if (leaves.length > 0) {
 						const panel = leaves[0].view as MeetNoteSidePanel;
-						panel.render();
+						if (panel && typeof panel.render === "function") panel.render();
 					}
 				}
 			} catch { /* server might be reconnecting */ }
 		}, 1000);
+	}
+
+	pauseRecording(): void {
+		if (!this.isRecording || this.isPaused) return;
+		// 현재 세그먼트의 경과분을 누적에 더하고 세그먼트를 닫는다.
+		// 이후 getRecordedElapsedMs()는 누적값만 반환 → 타이머가 멈춘 것처럼 보임.
+		if (this.recordingSegmentStart !== null) {
+			this.recordingElapsedMs += Date.now() - this.recordingSegmentStart;
+			this.recordingSegmentStart = null;
+		}
+		this.isPaused = true;
+		if (this.audioCapture) {
+			this.audioCapture.pause();
+		}
+		this.backendClient.sendPause();
+		this.statusBar.setPaused();
+		this.updateRibbonIcon();
+		new Notice("녹음이 일시중지되었습니다.");
+
+		const leaves = this.app.workspace.getLeavesOfType(SIDE_PANEL_VIEW_TYPE);
+		for (const leaf of leaves) {
+			(leaf.view as MeetNoteSidePanel).render();
+		}
+	}
+
+	resumeRecording(): void {
+		if (!this.isRecording || !this.isPaused) return;
+		// 새 세그먼트 시작. 누적값은 유지 → 타이머가 멈춘 자리에서 이어서 증가.
+		this.recordingSegmentStart = Date.now();
+		this.isPaused = false;
+		if (this.audioCapture) {
+			this.audioCapture.resume();
+		}
+		this.backendClient.sendResume();
+		this.statusBar.resumeRecording();
+		this.updateRibbonIcon();
+		new Notice("녹음이 재개되었습니다.");
+
+		const leaves = this.app.workspace.getLeavesOfType(SIDE_PANEL_VIEW_TYPE);
+		for (const leaf of leaves) {
+			(leaf.view as MeetNoteSidePanel).render();
+		}
 	}
 
 	private async activateSidePanel(): Promise<void> {
@@ -740,7 +1008,7 @@ export default class MeetNotePlugin extends Plugin {
 				if (!fmMatch) continue;
 				const dateMatch = fmMatch[1].match(/^date:\s*(.+)$/m);
 				if (dateMatch) {
-					const sameFolder = activeFolder && file.parent?.path === activeFolder;
+					const sameFolder = !!(activeFolder && file.parent?.path === activeFolder);
 					meetingFiles.push({ file, date: dateMatch[1].trim(), sameFolder });
 				}
 			}
@@ -794,7 +1062,7 @@ export default class MeetNotePlugin extends Plugin {
 	 * Check for processing results that were completed while plugin was offline.
 	 * Writes results to vault documents that haven't been updated yet.
 	 */
-	private async pickupPendingResults(): Promise<void> {
+	async pickupPendingResults(): Promise<void> {
 		try {
 			const baseUrl = this.getHttpBaseUrl();
 			const userId = encodeURIComponent(this.settings.emailFromAddress || "");
@@ -833,42 +1101,44 @@ export default class MeetNotePlugin extends Plugin {
 						results.speaking_stats || [],
 					);
 
-					// Generate summary
+					// Generate summary via shared helper (handles parse/generation failures + Notices)
 					try {
-						const { summarize } = await import("./summarizer");
 						const summaryResult = await summarize(results.segments_data);
-						if (summaryResult.success && summaryResult.summary) {
-							await this.app.vault.process(file as TFile, (c) => {
-								const summaryMatch = summaryResult.summary.match(/### 요약\n([\s\S]*?)(?=\n### |$)/);
-								const decisionsMatch = summaryResult.summary.match(/### 주요 결정사항\n([\s\S]*?)(?=\n### |$)/);
-								const actionsMatch = summaryResult.summary.match(/### 액션아이템\n([\s\S]*?)(?=\n### |$)/);
-								const tagsMatch = summaryResult.summary.match(/### 태그\n([\s\S]*?)(?=\n### |\n---|$)/);
-
-								let u = c;
-								if (summaryMatch) u = u.replace(/### 요약\n\n\(요약 생성 중\.\.\.\)/, `### 요약\n${summaryMatch[1].trimEnd()}`);
-								if (decisionsMatch) u = u.replace(/### 주요 결정사항\n\n\(요약 생성 중\.\.\.\)/, `### 주요 결정사항\n${decisionsMatch[1].trimEnd()}`);
-								if (actionsMatch) u = u.replace(/### 액션아이템\n\n\(요약 생성 중\.\.\.\)/, `### 액션아이템\n${actionsMatch[1].trimEnd()}`);
-								if (tagsMatch) u = u.replace(/### 태그\n\n\(요약 생성 중\.\.\.\)/, `### 태그\n${tagsMatch[1].trimEnd()}`);
-								if (u === c) u = u.replace(/\(요약 생성 중\.\.\.\)/g, "(없음)");
-								return u;
-							});
-						} else {
-							await this.app.vault.process(file as TFile, (c) =>
-								c.replace(/\(요약 생성 중\.\.\.\)/g, "(없음)")
-							);
-						}
+						await applySummaryToVault(this.app, file as TFile, summaryResult);
 					} catch (err) {
 						console.error("[MeetNote] Offline summary failed:", err);
+						await applySummaryToVault(this.app, file as TFile, {
+							success: false,
+							summary: "",
+							engine: "claude",
+						});
 					}
 
 					// Mark as written
 					await this.authFetch(`${baseUrl}/recordings/results/${filename}/written`, { method: "POST" });
 					new Notice(`오프라인 처리 결과 반영 완료: ${rec.document_name}`);
+
+					// Auto-refresh side panel so the recording moves from "대기 중" to "최근 회의"
+					try {
+						(panel as MeetNoteSidePanel).render();
+					} catch { /* ignore */ }
 				}
 			}
 		} catch (err) {
 			// Server might not be ready yet
 			console.debug("[MeetNote] Pending results check failed:", err);
+		}
+	}
+
+	/** Force-render all open MeetNote side panels (e.g. after settings change). */
+	refreshSidePanels(): void {
+		const leaves = this.app.workspace.getLeavesOfType(SIDE_PANEL_VIEW_TYPE);
+		for (const leaf of leaves) {
+			try {
+				(leaf.view as MeetNoteSidePanel).render();
+			} catch (err) {
+				console.warn("[MeetNote] refreshSidePanels failed:", err);
+			}
 		}
 	}
 

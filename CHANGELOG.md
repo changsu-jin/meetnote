@@ -2,6 +2,92 @@
 
 All notable changes to MeetNote are documented here.
 
+## [Unreleased] — bugfix/summary-depth
+
+### Changed
+- 요약 프롬프트 — 회의 길이/주제 수에 비례한 분량 스케일링 [ADR-005]. 짧은 회의는 기존처럼 3-5개 bullet, 긴 다주제 회의는 주제별로 7-15개까지 상세하게. 결정사항 "없음" 명시 지침, 액션아이템 누락 방지 지침 추가. (50분 7명 다주제 회의가 1줄로 뭉뚱그려지던 문제 해결)
+
+## [0.3.7] — 2026-04-27
+
+### Fixed
+- Plugin 업데이트(BRAT 자동 reload) 후 사이드 패널 navigation tab의 마이크 아이콘이 사라져 사용자가 수동으로 사이드 패널을 다시 열어야 하던 현상. `onload()`의 ribbon 등록 시점을 `workspace.onLayoutReady` 콜백으로 옮기고, 같은 콜백에서 사이드 패널이 없으면 자동으로 활성화. Ribbon DOM은 등록 전 `ribbonIconEl?.remove()`로 잔재 정리하여 idempotent. `onunload`에도 ribbon DOM 명시 제거 추가.
+
+## [0.3.6] — 2026-04-26
+
+### Fixed
+- 녹음 중 MD 파일명 변경 시 사이드패널 대기 중 목록이 옛 이름으로 노출되던 버그 (REC-100). 기존 `vault.on("rename")` 핸들러는 디스크 `meta.json`의 path만 갱신했는데 녹음 중인 세션은 아직 meta.json이 없어 no-op이 되었음. 새 WebSocket 메시지 `update_document`로 backend의 활성 세션 in-memory `_document_path`/`_document_name`도 즉시 갱신하여 stop 시점에 새 경로로 meta.json 저장. 시나리오 S56 추가.
+
+### Added
+- `docs/DEVELOPMENT.md` — 다른 맥북에 운영/테스트 환경을 동시 셋업하는 가이드 (격리 동작 원리, 환경변수, 트러블슈팅 포함)
+
+### Changed
+- `run-tests.sh` 사용자별 하드코딩 값 환경변수로 분리: `MEETNOTE_TEST_VAULT`, `MEETNOTE_TEST_EMAIL`, `MEETNOTE_TEST_VAULT_NAME`, `MEETNOTE_TEST_SERVER_PORT` (기본값은 그대로 cs.jin 환경)
+- 테스트 서버를 CPU 강제 실행 (`WHISPER_DEVICE=cpu`, `DIARIZATION_DEVICE=cpu`) — 운영 서버(8765)와 같은 머신에서 MPS Metal command buffer 충돌(`AGXG14XFamilyCommandBuffer assertion`) 회피. 운영 GPU와 동시 실행 안정화.
+- `transcriber.py`: `WHISPER_DEVICE=cpu`이면 MLX(Apple GPU 전용) 우회하고 faster-whisper 사용
+- `diarizer.py`: `DIARIZATION_DEVICE` env override 추가
+- 테스트 vault `.obsidian/appearance.json` 자동 라이트 테마 강제 (key는 `theme`, 잘못 쓰던 `baseTheme` 수정)
+- run-tests.sh 종료 시 격리 테스트 Obsidian 자동 kill — 다음 실행 깨끗한 상태 보장
+- 09-silent-defense.spec.ts E2E 추가 누락 수정: run-tests.sh playwright 인자에 09 spec 포함
+- S42 `.done` 마커 polling 한도 45s → 180s (CPU 처리 시간 마진)
+
+## [0.3.5] — 2026-04-21
+
+### Added
+- 무음 녹음 다층 방어 [ADR-006] — 마이크 실패로 인한 "감사합니다" 반복 환각이 문서에 도배되는 문제를 원천 차단
+  - 플러그인 `AudioCapture` — MediaStreamTrack onended/onmute/onunmute 감시, readyState 검증, 청크 RMS 기반 연속 무음 감지 (30초 간격 콜백)
+  - 플러그인 `main.ts` — 시작 직후 30초 내 무음이면 자동 정지, 장치 분리 시 자동 정지, 중간 무음은 경고 Notice
+  - 서버 `handle_stop` — PCM buffer peak 검사, 임계치 미만이면 meta.json에 `silent=true` + `peak_int16` 기록
+  - 서버 `/process-file` — silent 플래그 감지 시 STT/diarization 건너뛰고 실패 사유만 반환, `.done` 마커로 대기 큐 제거
+- 이어 녹음에서 silent WAV는 `_find_related_recordings`에서 병합 대상 제외 (정상 WAV 결과 오염 방지)
+- 테스트: S46~S55 추가 (`backend/tests/test_recordings.py`, `backend/tests/test_transcriber_filter.py`, `plugin/tests/e2e/09-silent-defense.spec.ts`)
+- `run-tests.sh` 완료 시 수동 체크리스트 5개 출력 (자동화 어려운 실제 하드웨어 시나리오)
+
+### Changed
+- Whisper 환각 억제 [ADR-006]
+  - `initial_prompt`에서 "QA", "API", "리뷰" 단일/축약 토큰 제거 → 긴 한국어 도메인 어휘만 유지 ("Q" 반복 환각 원인 차단)
+  - MLX 경로 `condition_on_previous_text=True → False` (환각 눈덩이 전파 차단)
+  - 전사 결과 후처리에서 동일 텍스트 3회 이상 연속 반복 시 세 번째부터 drop (`_filter_repeated_hallucinations`)
+
+## [0.3.0] — 2026-04-12 (Phase 3)
+
+### Added
+- 녹음 일시중지/재개 기능 (REC-88) [ADR-004]
+- 녹음 시작 시 새 MD 문서 자동 생성 — 1 MD = 1 녹음 원칙 (REC-92) [ADR-003]
+- 이어 녹음 — 사이드패널 "이어 녹음" 버튼 + WAV 병합 처리 (REC-92) [ADR-003]
+- 사이드패널 UI 개선 10건 — lucide 아이콘, 오프라인 배너, 경과시간, Modal 등 (REC-90)
+- 테스트 자동화 — Backend pytest 68개 + Playwright E2E 23개 + pre-commit hook (REC-89)
+- 최종 해피 패스 검증 — `run-tests.sh`의 [4/4] 스테이지가 `plugin/tests/e2e/99-happy-path.spec.ts`를 실행. 실제 fixture WAV로 UI 직접 구동 (처리 버튼 → 화자 등록 폼 입력 → 수동 참석자 추가 → Claude CLI 요약 → 이메일 발송 → 완성 MD 워크스페이스 오픈) H1~H8. 운영 흐름과 동일한 순서 보장. `--full` 플래그 폐지 (REC-97)
+- REC-97: 요약 파서 robust화 (##/### 헤딩, 코드펜스, preamble, 라벨 `|` alternation 처리). `SummaryFailureReason` 타입으로 no-transcript / engine-missing / generation-failed / parse-failed 4가지 구분 + 각각 별도 MD 메시지
+- REC-97: 사이드패널 — 10개 cap 해제, 이메일 변경 시 가시성 배너, pickupPendingResults 후 자동 render, MD 부재 클릭 시 Notice + render
+- REC-97: `SCENARIOS.md` S28~S39 + H1~H8 추가 (47개 시나리오 100% 자동화)
+- REC-97: 신규 E2E spec `07-recording-list.spec.ts`, `08-summary-rendering.spec.ts`, `99-happy-path.spec.ts`
+- 시나리오 레지스트리 `plugin/tests/SCENARIOS.md` — 27개 100% 자동화
+- 참석자 변경 시 문서 frontmatter 자동 갱신 (REC-94)
+- 설정: meetingFolder (회의록 저장 폴더)
+- ADR (Architecture Decision Records) 도입
+
+### Fixed
+- 파일 rename 시 사이드패널 미갱신 (REC-87)
+- 삭제된 녹음의 참석자 섹션 잔존
+- .env 따옴표 자동 제거 — SMTP 인식 수정 [ADR-002]
+- participants: [] 빈 배열 frontmatter 정규식
+- REC-96/97: 화자 등록 후 `unregistered_speakers` 카운트 — `isinstance(val, dict)` 기반으로 변경 (등록된 rich entry를 미등록으로 오집계하지 않음)
+- REC-97: 한국어 조사 붙은 화자 라벨 교체 누락 — `update_document_speaker`에 negative-lookahead catch-all regex 추가 (`화자1이`, `화자1의` 교체, `화자10` 안전)
+- REC-97: 일시중지/재개 타이머 불일치 — 사이드패널 헤더(wall-clock 점프) vs 상태바(0 리셋) 두 경로를 `plugin.getRecordedElapsedMs()` 단일 소스로 통일
+- REC-97: `run-tests.sh` 프로세스 격리 — 서버/Obsidian `nohup ... < /dev/null` + 올바른 `$!`/disown으로 `Killed: 9` dangling 메시지 제거. Obsidian CDP 자동 재시작. `(cmd &)` subshell 패턴으로 `$TAIL_PID`가 watcher PID를 가리키던 버그 수정
+- REC-98: 이어 녹음 사이드패널 중복 표시 (ADR-003 Amendment) — `/recordings/all`과 `/recordings/pending`이 WAV 단위로 나열하던 것을 `_aggregate_recordings_by_document()`로 `document_path` 기반 집계하도록 변경. `/recordings/delete`와 `/recordings/requeue`도 `_find_related_recordings(skip_done=False)`로 같은 document의 모든 WAV를 cascade 처리. 이전에는 이어 녹음 후 같은 회의록이 두 번 나타나 참석자 관리가 모호해지던 버그 해결
+
+### Changed
+- ~~process-file HTTP-only 모드 지원 [ADR-001]~~ (폐기 — 동시 처리 방어 무력화)
+- 삭제 확인: browser confirm → Obsidian Modal
+- 빌드에 TypeScript 타입 체크 포함
+
+### Docs
+- 오디오 파일 생명주기 (ARCHITECTURE.md) (REC-93)
+- PRD 사용 흐름 갱신
+
+---
+
 ## [0.1.0] - 2026-03-30
 
 ### Added

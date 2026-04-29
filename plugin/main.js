@@ -1,6 +1,8 @@
+var __create = Object.create;
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
 var __getOwnPropNames = Object.getOwnPropertyNames;
+var __getProtoOf = Object.getPrototypeOf;
 var __hasOwnProp = Object.prototype.hasOwnProperty;
 var __esm = (fn, res) => function __init() {
   return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
@@ -17,6 +19,14 @@ var __copyProps = (to, from, except, desc) => {
   }
   return to;
 };
+var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+  // If the importer is in node compatibility mode or this is not an ESM
+  // file that has been converted to a CommonJS file using a Babel-
+  // compatible transform (i.e. "__esModule" has not been set), then set
+  // "default" to the CommonJS "module.exports" for node compatibility.
+  isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+  mod
+));
 var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 
 // src/writer.ts
@@ -122,6 +132,18 @@ var init_writer = __esm({
       async init(file, startTime) {
         this.activeFile = file;
         this.startTime = startTime;
+        const existingContent = await this.app.vault.read(file);
+        if (existingContent.includes(SECTION_MARKER_START)) {
+          await this.app.vault.process(this.activeFile, (content) => {
+            const liveStart = content.indexOf(LIVE_MARKER_START);
+            const liveEnd = content.indexOf(LIVE_MARKER_END);
+            if (liveStart !== -1 && liveEnd !== -1) {
+              return content.slice(0, liveStart + LIVE_MARKER_START.length) + "\n" + content.slice(liveEnd);
+            }
+            return content;
+          });
+          return;
+        }
         const liveSection = [
           "",
           SECTION_MARKER_START,
@@ -329,191 +351,13 @@ var init_writer = __esm({
   }
 });
 
-// src/summarizer.ts
-var summarizer_exports = {};
-__export(summarizer_exports, {
-  summarize: () => summarize
-});
-function formatTranscript(segments) {
-  return segments.filter((s) => s.text.trim()).map((s) => `[${s.speaker}] ${s.text.trim()}`).join("\n");
-}
-function buildPrompt(transcript) {
-  const today = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
-  return SUMMARY_PROMPT.replace("{today}", today).replace("{transcript}", transcript.slice(0, MAX_TRANSCRIPT_CHARS));
-}
-function isClaudeAvailable() {
-  try {
-    const { execSync } = require("child_process");
-    const homedir = require("os").homedir();
-    const extraPaths = [
-      `${homedir}/.asdf/shims`,
-      `${homedir}/.asdf/installs/nodejs/24.2.0/bin`,
-      "/usr/local/bin",
-      "/opt/homebrew/bin"
-    ];
-    const env = { ...process.env, PATH: [...extraPaths, process.env.PATH || ""].join(":") };
-    execSync("which claude", { stdio: "ignore", timeout: 3e3, env });
-    return true;
-  } catch {
-    return false;
-  }
-}
-function getClaudePath() {
-  const homedir = require("os").homedir();
-  const candidates = [
-    `${homedir}/.asdf/installs/nodejs/24.2.0/bin/claude`,
-    `${homedir}/.asdf/shims/claude`,
-    "/usr/local/bin/claude",
-    "/opt/homebrew/bin/claude"
-  ];
-  const fs = require("fs");
-  for (const p of candidates) {
-    try {
-      if (fs.existsSync(p)) return p;
-    } catch {
-    }
-  }
-  return "claude";
-}
-function isOllamaAvailable() {
-  try {
-    const { execSync } = require("child_process");
-    execSync("ollama list", { stdio: "ignore", timeout: 5e3 });
-    return true;
-  } catch {
-    return false;
-  }
-}
-function summarizeWithOllama(prompt) {
-  return new Promise((resolve) => {
-    try {
-      const { execFile } = require("child_process");
-      execFile(
-        "ollama",
-        ["run", OLLAMA_MODEL, prompt],
-        { timeout: OLLAMA_TIMEOUT_MS, maxBuffer: 10 * 1024 * 1024 },
-        (error, stdout, stderr) => {
-          if (error) {
-            console.warn("[Summarizer] Ollama failed:", error.message);
-            resolve({ success: false, summary: "", engine: "ollama" });
-            return;
-          }
-          const output = stdout.trim();
-          if (output) {
-            console.log(`[Summarizer] Summary generated via Ollama/${OLLAMA_MODEL} (${output.length} chars).`);
-            resolve({ success: true, summary: output, engine: "ollama" });
-          } else {
-            resolve({ success: false, summary: "", engine: "ollama" });
-          }
-        }
-      );
-    } catch (err) {
-      console.warn("[Summarizer] Failed to execute Ollama:", err);
-      resolve({ success: false, summary: "", engine: "none" });
-    }
-  });
-}
-async function summarize(segments) {
-  const transcript = formatTranscript(segments);
-  if (!transcript) {
-    return { success: false, summary: "", engine: "none" };
-  }
-  if (!isClaudeAvailable()) {
-    console.log("[Summarizer] Claude CLI not found \u2014 trying Ollama...");
-    if (isOllamaAvailable()) {
-      const prompt2 = buildPrompt(transcript);
-      return summarizeWithOllama(prompt2);
-    }
-    console.log("[Summarizer] Ollama not found \u2014 skipping summary.");
-    return { success: false, summary: "", engine: "none" };
-  }
-  const prompt = buildPrompt(transcript);
-  return new Promise((resolve) => {
-    try {
-      const { execFile } = require("child_process");
-      const claudePath = getClaudePath();
-      const homedir = require("os").homedir();
-      const extraPaths = [
-        `${homedir}/.asdf/shims`,
-        `${homedir}/.asdf/installs/nodejs/24.2.0/bin`,
-        "/usr/local/bin",
-        "/opt/homebrew/bin"
-      ];
-      const env = { ...process.env, PATH: [...extraPaths, process.env.PATH || ""].join(":") };
-      const child = execFile(
-        claudePath,
-        ["-p", prompt],
-        { timeout: SUMMARY_TIMEOUT_MS, maxBuffer: 10 * 1024 * 1024, env },
-        (error, stdout, stderr) => {
-          if (error) {
-            console.warn("[Summarizer] Claude CLI failed:", error.message);
-            resolve({ success: false, summary: "", engine: "claude" });
-            return;
-          }
-          const output = stdout.trim();
-          if (output) {
-            console.log(`[Summarizer] Summary generated via Claude CLI (${output.length} chars).`);
-            resolve({ success: true, summary: output, engine: "claude" });
-          } else {
-            console.warn("[Summarizer] Claude CLI returned empty output.");
-            resolve({ success: false, summary: "", engine: "claude" });
-          }
-        }
-      );
-    } catch (err) {
-      console.warn("[Summarizer] Failed to execute Claude CLI:", err);
-      resolve({ success: false, summary: "", engine: "none" });
-    }
-  });
-}
-var MAX_TRANSCRIPT_CHARS, SUMMARY_TIMEOUT_MS, SUMMARY_PROMPT, OLLAMA_MODEL, OLLAMA_TIMEOUT_MS;
-var init_summarizer = __esm({
-  "src/summarizer.ts"() {
-    MAX_TRANSCRIPT_CHARS = 5e4;
-    SUMMARY_TIMEOUT_MS = 12e4;
-    SUMMARY_PROMPT = `\uB2F9\uC2E0\uC740 \uD68C\uC758\uB85D \uC694\uC57D \uC804\uBB38\uAC00\uC785\uB2C8\uB2E4. \uC544\uB798 \uD68C\uC758 \uB179\uCDE8\uB85D\uC744 \uBD84\uC11D\uD558\uC5EC \uD55C\uAD6D\uC5B4\uB85C \uAD6C\uC870\uD654\uB41C \uC694\uC57D\uC744 \uC791\uC131\uD574\uC8FC\uC138\uC694.
-
-\uC624\uB298 \uB0A0\uC9DC: {today}
-
-## \uCD9C\uB825 \uD615\uC2DD (\uB9C8\uD06C\uB2E4\uC6B4)
-
-### \uC694\uC57D
-- (\uD575\uC2EC \uB17C\uC758\uC0AC\uD56D\uC744 3~5\uAC1C bullet point\uB85C)
-
-### \uC8FC\uC694 \uACB0\uC815\uC0AC\uD56D
-- (\uD68C\uC758\uC5D0\uC11C \uACB0\uC815\uB41C \uC0AC\uD56D\uB4E4)
-
-### \uC561\uC158\uC544\uC774\uD15C
-- [ ] \uD560\uC77C \uB0B4\uC6A9 \u{1F464} \uB2F4\uB2F9\uC790\uC774\uB984 \u{1F4C5} YYYY-MM-DD
-
-### \uD0DC\uADF8
-#\uD0A4\uC6CC\uB4DC1 #\uD0A4\uC6CC\uB4DC2 #\uD0A4\uC6CC\uB4DC3
-
-## \uADDC\uCE59
-- \uB179\uCDE8\uB85D\uC5D0 \uBA85\uC2DC\uB41C \uB0B4\uC6A9\uB9CC \uC694\uC57D\uD558\uC138\uC694. \uCD94\uCE21\uD558\uC9C0 \uB9C8\uC138\uC694.
-- \uD654\uC790 \uC774\uB984\uC740 \uB179\uCDE8\uB85D\uC5D0 \uB098\uC628 \uADF8\uB300\uB85C \uC0AC\uC6A9\uD558\uC138\uC694.
-- \uC561\uC158\uC544\uC774\uD15C\uC774 \uC5C6\uC73C\uBA74 "\uC5C6\uC74C"\uC73C\uB85C \uD45C\uC2DC\uD558\uC138\uC694.
-- \uC561\uC158\uC544\uC774\uD15C\uC758 \uAE30\uD55C\uC740 \uBC18\uB4DC\uC2DC YYYY-MM-DD \uD615\uC2DD\uC73C\uB85C \uC791\uC131\uD558\uC138\uC694. \uC0C1\uB300\uC801 \uD45C\uD604(\uC608: "\uAE08\uC694\uC77C", "\uB2E4\uC74C \uC8FC")\uC740 \uC624\uB298 \uB0A0\uC9DC\uB97C \uAE30\uC900\uC73C\uB85C \uC808\uB300 \uB0A0\uC9DC\uB85C \uBCC0\uD658\uD558\uC138\uC694.
-- \uAE30\uD55C\uC774 \uBA85\uC2DC\uB418\uC9C0 \uC54A\uC740 \uC561\uC158\uC544\uC774\uD15C\uC740 \u{1F4C5} \uC5C6\uC774 \uC791\uC131\uD558\uC138\uC694.
-- \uD0DC\uADF8\uB294 \uD68C\uC758\uC758 \uD575\uC2EC \uC8FC\uC81C/\uD504\uB85C\uC81D\uD2B8/\uAE30\uC220\uC744 3~7\uAC1C \uCD94\uCD9C\uD558\uC138\uC694. \uD55C\uAE00 \uB610\uB294 \uC601\uC5B4 \uB2E8\uC5B4, \uACF5\uBC31 \uC5C6\uC774 #\uC73C\uB85C \uC2DC\uC791.
-- \uB9C8\uD06C\uB2E4\uC6B4 \uD615\uC2DD\uB9CC \uCD9C\uB825\uD558\uC138\uC694. \uB2E4\uB978 \uC124\uBA85\uC740 \uBD88\uD544\uC694\uD569\uB2C8\uB2E4.
-
-## \uC774\uBC88 \uD68C\uC758 \uB179\uCDE8\uB85D
-
-{transcript}
-`;
-    OLLAMA_MODEL = "exaone3.5:7.8b";
-    OLLAMA_TIMEOUT_MS = 18e4;
-  }
-});
-
 // src/main.ts
 var main_exports = {};
 __export(main_exports, {
   default: () => MeetNotePlugin
 });
 module.exports = __toCommonJS(main_exports);
-var import_obsidian4 = require("obsidian");
+var import_obsidian6 = require("obsidian");
 
 // src/settings.ts
 var import_obsidian = require("obsidian");
@@ -521,6 +365,8 @@ var import_obsidian = require("obsidian");
 // src/audio-capture.ts
 var CHUNK_DURATION_SECONDS = 5;
 var TARGET_SAMPLE_RATE = 16e3;
+var SILENCE_RMS_THRESHOLD = 1e-3;
+var SILENCE_CHUNK_COUNT_WARN = 6;
 var AudioCapture = class {
   constructor(callbacks) {
     this.stream = null;
@@ -530,10 +376,42 @@ var AudioCapture = class {
     this.buffer = [];
     this.samplesCollected = 0;
     this._isCapturing = false;
+    this._isPaused = false;
+    this.silentChunkCount = 0;
     this.callbacks = callbacks;
   }
   get isCapturing() {
     return this._isCapturing;
+  }
+  get isPaused() {
+    return this._isPaused;
+  }
+  /** 연속 무음 청크 수. 테스트/진단용으로 노출. */
+  get consecutiveSilentChunks() {
+    return this.silentChunkCount;
+  }
+  /**
+   * 현재 트랙이 실제로 살아있는지 재확인한다.
+   * 일부 환경(Electron, pause/resume 전이 등)에서 `track.onended`가
+   * spurious하게 발동되는 경우가 있어, 콜백을 자동 정지로 연결하기 전에
+   * grace period 후 이 메서드로 재확인한다.
+   */
+  isTrackAlive() {
+    const track = this.stream?.getAudioTracks?.()[0];
+    return !!track && track.readyState === "live" && this.stream?.active !== false;
+  }
+  pause() {
+    if (this._isCapturing && !this._isPaused) {
+      this._isPaused = true;
+      if (this.samplesCollected > 0) {
+        this.flushChunk();
+      }
+    }
+  }
+  resume() {
+    if (this._isCapturing && this._isPaused) {
+      this._isPaused = false;
+    }
   }
   /**
    * Start capturing audio from the specified device (or default).
@@ -549,8 +427,31 @@ var AudioCapture = class {
         }
       };
       this.stream = await navigator.mediaDevices.getUserMedia(constraints);
+      const track = this.stream.getAudioTracks()[0];
+      if (!track) {
+        this.callbacks.onError("\uB9C8\uC774\uD06C \uD2B8\uB799\uC744 \uAC00\uC838\uC62C \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
+        this.cleanup();
+        return;
+      }
+      if (track.readyState !== "live") {
+        this.callbacks.onError(`\uB9C8\uC774\uD06C\uAC00 \uC900\uBE44\uB418\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4 (readyState=${track.readyState}).`);
+        this.cleanup();
+        return;
+      }
+      track.onended = () => {
+        console.warn("[MeetNote] MediaStreamTrack ended \u2014 \uB9C8\uC774\uD06C \uB04A\uAE40");
+        this.callbacks.onTrackEnded?.();
+      };
+      track.onmute = () => {
+        console.warn("[MeetNote] MediaStreamTrack muted");
+        this.callbacks.onTrackMuted?.();
+      };
+      track.onunmute = () => {
+        console.log("[MeetNote] MediaStreamTrack unmuted");
+        this.callbacks.onTrackUnmuted?.();
+      };
       this.audioContext = new AudioContext({
-        sampleRate: this.stream.getAudioTracks()[0].getSettings().sampleRate || 44100
+        sampleRate: track.getSettings().sampleRate || 44100
       });
       this.sourceNode = this.audioContext.createMediaStreamSource(this.stream);
       this.scriptProcessor = this.audioContext.createScriptProcessor(4096, 1, 1);
@@ -558,8 +459,9 @@ var AudioCapture = class {
       const samplesPerChunk = TARGET_SAMPLE_RATE * CHUNK_DURATION_SECONDS;
       this.buffer = [];
       this.samplesCollected = 0;
+      this.silentChunkCount = 0;
       this.scriptProcessor.onaudioprocess = (event) => {
-        if (!this._isCapturing) return;
+        if (!this._isCapturing || this._isPaused) return;
         const inputData = event.inputBuffer.getChannelData(0);
         const resampled = inputSampleRate === TARGET_SAMPLE_RATE ? new Float32Array(inputData) : this.resample(inputData, inputSampleRate, TARGET_SAMPLE_RATE);
         this.buffer.push(resampled);
@@ -583,6 +485,7 @@ var AudioCapture = class {
   stop() {
     if (!this._isCapturing) return;
     this._isCapturing = false;
+    this._isPaused = false;
     if (this.samplesCollected > 0) {
       this.flushChunk();
     }
@@ -613,10 +516,30 @@ var AudioCapture = class {
       merged.set(arr, offset);
       offset += arr.length;
     }
+    const rms = this.computeRms(merged);
+    if (rms < SILENCE_RMS_THRESHOLD) {
+      this.silentChunkCount++;
+      if (this.silentChunkCount === SILENCE_CHUNK_COUNT_WARN || this.silentChunkCount > SILENCE_CHUNK_COUNT_WARN && this.silentChunkCount % SILENCE_CHUNK_COUNT_WARN === 0) {
+        this.callbacks.onSilence?.(this.silentChunkCount);
+      }
+    } else {
+      if (this.silentChunkCount > 0) {
+        console.log(`[MeetNote] \uBB34\uC74C \uD574\uC81C (\uC5F0\uC18D ${this.silentChunkCount}\uAC1C \uCCAD\uD06C \uD6C4 \uBCF5\uADC0)`);
+      }
+      this.silentChunkCount = 0;
+    }
     const pcm = this.float32ToInt16(merged);
     this.buffer = [];
     this.samplesCollected = 0;
     this.callbacks.onChunk(pcm.buffer);
+  }
+  computeRms(samples) {
+    if (samples.length === 0) return 0;
+    let sumSquares = 0;
+    for (let i = 0; i < samples.length; i++) {
+      sumSquares += samples[i] * samples[i];
+    }
+    return Math.sqrt(sumSquares / samples.length);
   }
   float32ToInt16(float32) {
     const int16 = new Int16Array(float32.length);
@@ -654,11 +577,17 @@ var AudioCapture = class {
       this.audioContext = null;
     }
     if (this.stream) {
-      this.stream.getTracks().forEach((t) => t.stop());
+      this.stream.getTracks().forEach((t) => {
+        t.onended = null;
+        t.onmute = null;
+        t.onunmute = null;
+        t.stop();
+      });
       this.stream = null;
     }
     this.buffer = [];
     this.samplesCollected = 0;
+    this.silentChunkCount = 0;
   }
 };
 
@@ -671,7 +600,10 @@ var DEFAULT_SETTINGS = {
   audioDevice: "",
   emailFromAddress: "",
   gitlabLinkEnabled: true,
-  onboardingDone: false
+  meetingFolder: "meetings",
+  onboardingDone: false,
+  ssoToken: "",
+  ssoUserId: ""
 };
 var MeetNoteSettingTab = class extends import_obsidian.PluginSettingTab {
   constructor(app, plugin) {
@@ -715,6 +647,13 @@ var MeetNoteSettingTab = class extends import_obsidian.PluginSettingTab {
         await this.plugin.saveSettings();
       });
     });
+    containerEl.createEl("h3", { text: "\uD68C\uC758\uB85D" });
+    new import_obsidian.Setting(containerEl).setName("\uD68C\uC758\uB85D \uC800\uC7A5 \uD3F4\uB354").setDesc("\uB179\uC74C \uC2DC\uC791 \uC2DC \uC0C8 \uD68C\uC758\uB85D \uBB38\uC11C\uAC00 \uC0DD\uC131\uB418\uB294 \uD3F4\uB354 (vault \uB0B4 \uACBD\uB85C)").addText(
+      (text) => text.setPlaceholder("meetings").setValue(this.plugin.settings.meetingFolder).onChange(async (value) => {
+        this.plugin.settings.meetingFolder = value.trim();
+        await this.plugin.saveSettings();
+      })
+    );
     containerEl.createEl("h3", { text: "\uCC38\uC11D\uC790 / \uC774\uBA54\uC77C" });
     new import_obsidian.Setting(containerEl).setName("\uCC38\uC11D\uC790 \uC790\uB3D9\uC644\uC131 \uACBD\uB85C").setDesc("vault \uB0B4 \uC0AC\uC6A9\uC790 \uC815\uBCF4 \uD3F4\uB354 (\uC774\uB984 + \uC774\uBA54\uC77C \uC790\uB3D9\uC644\uC131\uC5D0 \uC0AC\uC6A9)").addText(
       (text) => text.setPlaceholder("people \uB610\uB294 team/members").setValue(this.plugin.settings.participantSuggestPath).onChange(async (value) => {
@@ -722,10 +661,15 @@ var MeetNoteSettingTab = class extends import_obsidian.PluginSettingTab {
         await this.plugin.saveSettings();
       })
     );
-    new import_obsidian.Setting(containerEl).setName("\uBC1C\uC2E0\uC790 \uC774\uBA54\uC77C *").setDesc("\uC0AC\uC6A9\uC790 \uC2DD\uBCC4 + \uC774\uBA54\uC77C \uBC1C\uC1A1 From \uC8FC\uC18C (\uD544\uC218)").addText((text) => {
+    new import_obsidian.Setting(containerEl).setName("\uBC1C\uC2E0\uC790 \uC774\uBA54\uC77C *").setDesc("\uC0AC\uC6A9\uC790 \uC2DD\uBCC4 + \uC774\uBA54\uC77C \uBC1C\uC1A1 From \uC8FC\uC18C (\uD544\uC218). \uBCC0\uACBD \uC2DC \uC0AC\uC774\uB4DC\uD328\uB110 \uD68C\uC758\uB85D \uBAA9\uB85D\uC774 \uC790\uB3D9 \uAC31\uC2E0\uB429\uB2C8\uB2E4.").addText((text) => {
       text.setPlaceholder("your@company.com").setValue(this.plugin.settings.emailFromAddress).onChange(async (value) => {
-        this.plugin.settings.emailFromAddress = value.trim();
+        const next = value.trim();
+        const prev = this.plugin.settings.emailFromAddress;
+        this.plugin.settings.emailFromAddress = next;
         await this.plugin.saveSettings();
+        if (next !== prev) {
+          this.plugin.refreshSidePanels();
+        }
       });
       const val = this.plugin.settings.emailFromAddress;
       if (!val || !this.isValidEmail(val)) {
@@ -767,8 +711,13 @@ var BackendClient = class {
     this.reconnectTimer = null;
     this.shouldReconnect = false;
     this._connected = false;
+    this._ssoToken = "";
     this.serverUrl = serverUrl;
     this.httpBaseUrl = this.deriveHttpBaseUrl(serverUrl);
+  }
+  /** Set SSO token for WebSocket authentication */
+  setSSOToken(token) {
+    this._ssoToken = token;
   }
   /** Derive the HTTP base URL from a WebSocket URL, stripping the /ws path. */
   deriveHttpBaseUrl(wsUrl) {
@@ -850,6 +799,20 @@ var BackendClient = class {
       this.httpStop();
     }
   }
+  sendPause() {
+    this.send({ type: "pause" });
+  }
+  sendResume() {
+    this.send({ type: "resume" });
+  }
+  /**
+   * 녹음 중 MD 파일이 rename되었을 때 활성 session의 document_path/name을
+   * 즉시 갱신하도록 backend에 알린다. 이게 없으면 stop 시점에 in-memory 옛
+   * 값으로 meta.json이 저장되어 사이드패널에 옛 이름으로 노출됨.
+   */
+  sendUpdateDocument(config) {
+    this.send({ type: "update_document", config });
+  }
   /** Send a binary audio chunk (PCM data) to the server. */
   sendAudioChunk(pcmData) {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
@@ -860,9 +823,12 @@ var BackendClient = class {
   }
   async httpStop() {
     try {
+      const headers = {};
+      if (this._ssoToken) headers["Authorization"] = `Bearer ${this._ssoToken}`;
       const response = await (0, import_obsidian2.requestUrl)({
         url: `${this.httpBaseUrl}/stop`,
-        method: "POST"
+        method: "POST",
+        headers
       });
       console.log("[BackendClient] HTTP stop response:", response.json);
     } catch (err) {
@@ -885,9 +851,12 @@ var BackendClient = class {
   }
   // ── HTTP methods ───────────────────────────────────────────────────
   async fetchStatus() {
+    const headers = {};
+    if (this._ssoToken) headers["Authorization"] = `Bearer ${this._ssoToken}`;
     const response = await (0, import_obsidian2.requestUrl)({
       url: `${this.httpBaseUrl}/status`,
-      method: "GET"
+      method: "GET",
+      headers
     });
     return response.json;
   }
@@ -899,7 +868,8 @@ var BackendClient = class {
       this.ws = null;
     }
     try {
-      this.ws = new WebSocket(this.serverUrl);
+      const wsUrl = this._ssoToken ? `${this.serverUrl}${this.serverUrl.includes("?") ? "&" : "?"}token=${this._ssoToken}` : this.serverUrl;
+      this.ws = new WebSocket(wsUrl);
     } catch (err) {
       console.error("[BackendClient] Failed to create WebSocket:", err);
       this.scheduleReconnect();
@@ -953,7 +923,7 @@ var BackendClient = class {
         this.callbacks.onProgress?.(msg.stage, msg.percent);
         break;
       case "ping":
-        this.send({ type: "pong" });
+        this.ws?.send(JSON.stringify({ type: "pong" }));
         break;
       default:
         console.warn(
@@ -993,13 +963,19 @@ init_writer();
 var RecorderStatusBar = class {
   constructor(statusBarEl) {
     this.timerInterval = null;
-    this.recordingStartTime = null;
+    this.elapsedProvider = () => 0;
     this.connected = false;
     this.recording = false;
     this.processing = false;
     this.chunkCount = 0;
     this.el = statusBarEl;
     this.setIdle();
+  }
+  /**
+   * 경과 시간(ms)을 반환하는 함수 주입. plugin이 녹음 시작 시 한 번 호출.
+   */
+  setElapsedProvider(fn) {
+    this.elapsedProvider = fn;
   }
   // ── Public state updates ───────────────────────────────────────────
   /**
@@ -1015,13 +991,22 @@ var RecorderStatusBar = class {
     }
   }
   /**
-   * Start showing the recording timer.
+   * Start showing the recording timer. (초기 녹음 시작)
    */
   startRecording() {
     this.recording = true;
     this.processing = false;
     this.chunkCount = 0;
-    this.recordingStartTime = /* @__PURE__ */ new Date();
+    this.el.style.display = "";
+    this.clearTimer();
+    this.updateElapsed();
+    this.timerInterval = setInterval(() => this.updateElapsed(), 1e3);
+  }
+  /**
+   * 일시중지 상태에서 재개. chunkCount는 보존한다.
+   */
+  resumeRecording() {
+    this.recording = true;
     this.el.style.display = "";
     this.clearTimer();
     this.updateElapsed();
@@ -1034,12 +1019,23 @@ var RecorderStatusBar = class {
     this.chunkCount++;
   }
   /**
+   * Show paused state in the status bar. 누적 경과 시간을 함께 표시.
+   */
+  setPaused() {
+    this.clearTimer();
+    this.el.style.display = "";
+    const elapsedMs = this.elapsedProvider();
+    const elapsed = Math.floor(elapsedMs / 1e3);
+    const mm = String(Math.floor(elapsed / 60)).padStart(2, "0");
+    const ss = String(elapsed % 60).padStart(2, "0");
+    this.el.setText(`\u23F8 \uC77C\uC2DC\uC911\uC9C0 ${mm}:${ss}`);
+  }
+  /**
    * Stop the recording timer. Typically transitions to processing or idle.
    */
   stopRecording() {
     this.recording = false;
     this.clearTimer();
-    this.recordingStartTime = null;
   }
   /**
    * Show post-processing progress (e.g., diarization).
@@ -1059,7 +1055,6 @@ var RecorderStatusBar = class {
     this.recording = false;
     this.processing = false;
     this.clearTimer();
-    this.recordingStartTime = null;
     if (!this.connected) {
       this.el.setText("\uC11C\uBC84 \uC5F0\uACB0 \uB04A\uAE40");
       this.el.style.display = "";
@@ -1076,10 +1071,8 @@ var RecorderStatusBar = class {
   }
   // ── Internal helpers ───────────────────────────────────────────────
   updateElapsed() {
-    if (!this.recordingStartTime) return;
-    const elapsed = Math.floor(
-      (Date.now() - this.recordingStartTime.getTime()) / 1e3
-    );
+    const elapsedMs = this.elapsedProvider();
+    const elapsed = Math.floor(elapsedMs / 1e3);
     const minutes = Math.floor(elapsed / 60);
     const seconds = elapsed % 60;
     const mm = String(minutes).padStart(2, "0");
@@ -1096,14 +1089,294 @@ var RecorderStatusBar = class {
 };
 
 // src/side-panel.ts
+var import_obsidian4 = require("obsidian");
+
+// src/summarizer.ts
 var import_obsidian3 = require("obsidian");
-init_summarizer();
+var MAX_TRANSCRIPT_CHARS = 5e4;
+var SUMMARY_TIMEOUT_MS = 12e4;
+var SUMMARY_PROMPT = `\uB2F9\uC2E0\uC740 \uD68C\uC758\uB85D \uC694\uC57D \uC804\uBB38\uAC00\uC785\uB2C8\uB2E4. \uC544\uB798 \uD68C\uC758 \uB179\uCDE8\uB85D\uC744 \uBD84\uC11D\uD558\uC5EC \uD55C\uAD6D\uC5B4\uB85C \uAD6C\uC870\uD654\uB41C \uC694\uC57D\uC744 \uC791\uC131\uD574\uC8FC\uC138\uC694.
+
+\uC624\uB298 \uB0A0\uC9DC: {today}
+
+# \uCD9C\uB825 \uD615\uC2DD (\uC774 \uD5E4\uB529 \uAD6C\uC870 \uADF8\uB300\uB85C \uC0AC\uC6A9)
+
+### \uC694\uC57D
+### \uC8FC\uC694 \uACB0\uC815\uC0AC\uD56D
+### \uC561\uC158\uC544\uC774\uD15C
+### \uD0DC\uADF8
+
+# \uAC01 \uC139\uC158 \uC791\uC131 \uAE30\uC900 (\uC5C4\uACA9\uD788 \uC900\uC218)
+
+## 1. "### \uC694\uC57D" \uC139\uC158
+- \uD68C\uC758\uC5D0\uC11C \uB17C\uC758\uB41C **\uBAA8\uB4E0 \uC8FC\uC81C/\uC544\uC820\uB2E4\uB97C \uBE60\uC9D0\uC5C6\uC774** bullet\uB85C \uB098\uC5F4.
+- \uC8FC\uC81C\uAC00 5\uAC1C\uBA74 \uCD5C\uC18C 5\uAC1C bullet, 10\uAC1C\uBA74 \uCD5C\uC18C 10\uAC1C. \uC8FC\uC81C \uC555\uCD95 \uAE08\uC9C0.
+- \uAC01 bullet\uC740 "\uB204\uAC00/\uBB34\uC5C7\uC744/\uC65C" \uC694\uC18C\uB97C \uB2F4\uC544 \uAD6C\uCCB4\uC801\uC73C\uB85C \uC791\uC131 (\uB2E8\uC21C \uD0A4\uC6CC\uB4DC \uB098\uC5F4 X).
+- \uD68C\uC758 \uAE38\uC774\uBCC4 \uCD5C\uC18C \uAC1C\uC218: 10\uBD84 \uBBF8\uB9CC 2\uAC1C, 10-30\uBD84 3-5\uAC1C, 30\uBD84-1\uC2DC\uAC04 5-10\uAC1C, 1\uC2DC\uAC04 \uC774\uC0C1 8-15\uAC1C.
+- **\uC774 \uC139\uC158\uC740 \uC808\uB300 \uBE44\uC6B0\uC9C0 \uB9C8\uC138\uC694.** \uB17C\uC758\uB41C \uAC83\uC774 \uD558\uB098\uB3C4 \uC5C6\uC744 \uB9AC \uC5C6\uC2B5\uB2C8\uB2E4.
+- \uCD9C\uB825 \uC608:
+  \`\`\`
+  ### \uC694\uC57D
+  - \uBC15\uC900\uD718\uAC00 \uC774\uBC88 \uC8FC API \uAC1C\uBC1C \uC644\uB8CC \uC0C1\uD669 \uACF5\uC720 \u2014 \uC778\uC99D/\uAD8C\uD55C \uBAA8\uB4C8 \uAD6C\uD604 \uC644\uB8CC
+  - \uC2E0\uC778\uC218\uAC00 \uD504\uB860\uD2B8\uC5D4\uB4DC \uD14C\uC2A4\uD2B8 \uCEE4\uBC84\uB9AC\uC9C0 \uBD80\uC871 \uC774\uC288 \uC81C\uAE30
+  - \uB2E4\uC74C \uC2A4\uD504\uB9B0\uD2B8 \uC6B0\uC120\uC21C\uC704\uB85C \uD654\uC790 \uB9E4\uCE6D \uC815\uD655\uB3C4 \uAC1C\uC120 \uB17C\uC758 \uC9C4\uD589
+  \`\`\`
+
+## 2. "### \uC8FC\uC694 \uACB0\uC815\uC0AC\uD56D" \uC139\uC158
+- \uD68C\uC758\uC5D0\uC11C **\uBA85\uC2DC\uC801\uC73C\uB85C \uD569\uC758/\uACB0\uC815\uB41C \uC0AC\uD56D\uC744 \uD558\uB098\uB3C4 \uBE60\uC9D0\uC5C6\uC774** \uB098\uC5F4.
+- "~\uD558\uAE30\uB85C \uD568", "~\uB85C \uACB0\uC815", "~\uC528\uAC00 \uB2F4\uB2F9", "~\uAE4C\uC9C0 \uC644\uB8CC" \uAC19\uC740 \uD45C\uD604\uC774 \uB179\uCDE8\uC5D0 \uC788\uC73C\uBA74 \uBAA8\uB450 \uBCC4\uB3C4 bullet.
+- \uC77C\uC815 \uACB0\uC815, \uB2F4\uB2F9\uC790 \uACB0\uC815, \uBC29\uBC95\uB860 \uACB0\uC815, \uAE30\uAC01\uB41C \uC81C\uC548 \uBAA8\uB450 \uD3EC\uD568.
+- \uC815\uB9D0 \uACB0\uC815\uB41C \uAC8C \uD558\uB098\uB3C4 \uC5C6\uC73C\uBA74 "- \uC5C6\uC74C" \uD55C \uC904\uB9CC \uC791\uC131.
+
+## 3. "### \uC561\uC158\uC544\uC774\uD15C" \uC139\uC158
+- \uB204\uAD70\uAC00\uC5D0\uAC8C \uD560\uB2F9\uB41C \uD589\uB3D9\uC744 **\uD558\uB098\uB3C4 \uBE60\uC9D0\uC5C6\uC774** \uCCB4\uD06C\uBC15\uC2A4\uB85C \uB098\uC5F4.
+- \uC2DD\uBCC4 \uAE30\uC900: "\uC81C\uAC00 ~\uD560\uAC8C\uC694", "~\uC528\uAC00 ~\uD574\uC8FC\uC138\uC694", "~\uAE4C\uC9C0 ~\uBD80\uD0C1", "~\uD655\uC778\uD558\uACA0\uC2B5\uB2C8\uB2E4" \uB4F1 \uC8FC\uC5B4+\uD589\uB3D9+\uC758\uC9C0/\uC694\uCCAD.
+- \uD615\uC2DD: \`- [ ] \uD560\uC77C \uB0B4\uC6A9 \u{1F464} \uB2F4\uB2F9\uC790 \u{1F4C5} YYYY-MM-DD\`
+- \uB2F4\uB2F9\uC790 \uBBF8\uC2DD\uBCC4 \uC2DC \u{1F464} \uC0DD\uB7B5, \uAE30\uD55C \uBBF8\uBA85\uC2DC \uC2DC \u{1F4C5} \uC0DD\uB7B5. \uD558\uC9C0\uB9CC \uC544\uC774\uD15C \uC790\uCCB4\uB294 \uBC18\uB4DC\uC2DC \uD3EC\uD568.
+- \uC0C1\uB300\uC801 \uAE30\uD55C("\uAE08\uC694\uC77C", "\uB2E4\uC74C \uC8FC")\uC740 \uC624\uB298 \uB0A0\uC9DC({today}) \uAE30\uC900 YYYY-MM-DD\uB85C \uBCC0\uD658.
+- \uC561\uC158\uC544\uC774\uD15C\uC774 \uC815\uB9D0 \uC5C6\uC73C\uBA74 "- \uC5C6\uC74C" \uD55C \uC904\uB9CC \uC791\uC131.
+
+## 4. "### \uD0DC\uADF8" \uC139\uC158
+- \uD68C\uC758 \uD575\uC2EC \uC8FC\uC81C/\uD504\uB85C\uC81D\uD2B8/\uAE30\uC220 **3-7\uAC1C**. \uD55C \uC904\uC5D0 \uACF5\uBC31\uC73C\uB85C \uAD6C\uBD84.
+- \uD55C\uAE00 \uB610\uB294 \uC601\uC5B4, \uACF5\uBC31 \uC5C6\uC774, \uAC01 \uD0DC\uADF8 \uC55E\uC5D0 #.
+- \uC608: \`#API\uAC1C\uBC1C #\uD654\uC790\uB9E4\uCE6D #\uC2A4\uD504\uB9B0\uD2B8\uACC4\uD68D #\uD14C\uC2A4\uD2B8\uCEE4\uBC84\uB9AC\uC9C0\`
+
+# \uC5C4\uACA9\uD55C \uADDC\uCE59
+
+- \uB179\uCDE8\uB85D\uC5D0 \uBA85\uC2DC\uB41C \uB0B4\uC6A9\uB9CC \uC0AC\uC6A9. \uCD94\uCE21/\uC0C1\uC0C1 \uAE08\uC9C0.
+- \uD654\uC790 \uC774\uB984\uC740 \uB179\uCDE8\uB85D\uC5D0 \uB098\uC628 \uADF8\uB300\uB85C \uC0AC\uC6A9.
+- \uAE34 \uD68C\uC758\uB97C \uD55C\uB450 \uC904\uB85C \uBB49\uB6B1\uADF8\uB9AC\uB294 \uAC83\uC740 \uC2E4\uD328\uD55C \uC694\uC57D\uC785\uB2C8\uB2E4.
+- \uC911\uBCF5\uB41C bullet \uAE08\uC9C0 \u2014 \uAC19\uC740 \uC8FC\uC81C\uB294 \uD558\uB098\uC758 bullet\uC5D0 \uD1B5\uD569.
+- \uB9C8\uD06C\uB2E4\uC6B4\uB9CC \uCD9C\uB825. \uBA38\uB9AC\uB9D0/\uAF2C\uB9AC\uB9D0/\uC124\uBA85 \uAE08\uC9C0.
+
+# \uC774\uBC88 \uD68C\uC758 \uB179\uCDE8\uB85D
+
+{transcript}
+`;
+function parseSummaryText(raw) {
+  const empty = { ok: false, summary: "", decisions: "", actions: "", tags: "" };
+  if (!raw || !raw.trim()) return empty;
+  let text = raw.trim();
+  const fenceMatch = text.match(/^```(?:markdown|md)?\s*\n([\s\S]*?)\n```\s*$/);
+  if (fenceMatch) text = fenceMatch[1].trim();
+  const section = (label) => {
+    const re = new RegExp(
+      `^[ \\t]*#{2,3}[ \\t]*\\**(?:${label})\\**[ \\t]*\\n([\\s\\S]*?)(?=\\n[ \\t]*#{2,3}[ \\t]*\\**[\uAC00-\uD7A3A-Za-z]|\\n---|(?![\\s\\S]))`,
+      "m"
+    );
+    const m = text.match(re);
+    return m && m[1] != null ? m[1].trim() : "";
+  };
+  const summary = section("\uC694\uC57D");
+  const decisions = section("\uC8FC\uC694\\s*\uACB0\uC815\uC0AC\uD56D");
+  const actions = section("\uC561\uC158\\s*\uC544\uC774\uD15C|\uC561\uC158\uC544\uC774\uD15C|Action\\s*Items?");
+  const tags = section("\uD0DC\uADF8|Tags?");
+  const ok = !!(summary || decisions || actions || tags);
+  return { ok, summary, decisions, actions, tags };
+}
+var PLACEHOLDER_RE = /\(요약 생성 중\.\.\.\)/g;
+async function applySummaryToVault(app, file, result) {
+  if (!result.success) {
+    const reason = result.reason ?? (result.engine === "none" ? "engine-missing" : "generation-failed");
+    const replacement = reason === "no-transcript" ? "(\uB179\uCDE8 \uB0B4\uC6A9 \uC5C6\uC74C)" : reason === "engine-missing" ? "(\uC694\uC57D \uC0DD\uB7B5 \u2014 AI \uC5D4\uC9C4 \uBBF8\uC124\uCE58)" : "(\uC694\uC57D \uC0DD\uC131 \uC2E4\uD328)";
+    try {
+      await app.vault.process(file, (c) => c.replace(PLACEHOLDER_RE, replacement));
+    } catch (err) {
+      console.error("[Summarizer] Failed to write fallback placeholder:", err);
+    }
+    if (reason === "no-transcript") {
+    } else if (reason === "engine-missing") {
+      new import_obsidian3.Notice("Claude CLI/Ollama\uAC00 \uC124\uCE58\uB418\uC5B4 \uC788\uC9C0 \uC54A\uC544 \uC694\uC57D\uC744 \uC0DD\uB7B5\uD569\uB2C8\uB2E4.", 5e3);
+    } else {
+      new import_obsidian3.Notice("\uC694\uC57D \uC0DD\uC131\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4. \uCF58\uC194 \uB85C\uADF8\uB97C \uD655\uC778\uD574\uC8FC\uC138\uC694.", 8e3);
+    }
+    return { ok: false, reason };
+  }
+  const parsed = parseSummaryText(result.summary);
+  if (!parsed.ok) {
+    console.warn("[Summarizer] Could not parse summary output. Raw text:\n", result.summary);
+    try {
+      await app.vault.process(file, (c) => c.replace(PLACEHOLDER_RE, "(\uC694\uC57D \uD30C\uC2F1 \uC2E4\uD328)"));
+    } catch (err) {
+      console.error("[Summarizer] Failed to write parse-failed placeholder:", err);
+    }
+    new import_obsidian3.Notice("\uC694\uC57D \uD615\uC2DD\uC744 \uC778\uC2DD\uD558\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4 (\uC694\uC57D \uD30C\uC2F1 \uC2E4\uD328). \uCF58\uC194 \uB85C\uADF8 \uD655\uC778.", 8e3);
+    return { ok: false, reason: "parse-failed" };
+  }
+  try {
+    await app.vault.process(file, (content) => {
+      let u = content;
+      const repl = (label, val) => {
+        const re = new RegExp(
+          `(### ${label})\\n[\\s\\S]*?(?=\\n### |\\n## |\\n---\\n|\\n---$)`,
+          "m"
+        );
+        const body = val.trim() || "(\uC5C6\uC74C)";
+        u = u.replace(re, `$1
+${body}
+`);
+      };
+      repl("\uC694\uC57D", parsed.summary);
+      repl("\uC8FC\uC694 \uACB0\uC815\uC0AC\uD56D", parsed.decisions);
+      repl("\uC561\uC158\uC544\uC774\uD15C", parsed.actions);
+      repl("\uD0DC\uADF8", parsed.tags);
+      u = u.replace(PLACEHOLDER_RE, "(\uC5C6\uC74C)");
+      return u;
+    });
+  } catch (err) {
+    console.error("[Summarizer] Failed to apply summary to vault:", err);
+    new import_obsidian3.Notice("\uC694\uC57D \uC801\uC6A9 \uC911 \uC624\uB958\uAC00 \uBC1C\uC0DD\uD588\uC2B5\uB2C8\uB2E4.", 8e3);
+    return { ok: false, reason: "generation-failed" };
+  }
+  return { ok: true };
+}
+function formatTranscript(segments) {
+  return segments.filter((s) => s.text.trim()).map((s) => `[${s.speaker}] ${s.text.trim()}`).join("\n");
+}
+function buildPrompt(transcript) {
+  const today = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+  return SUMMARY_PROMPT.replace("{today}", today).replace("{transcript}", transcript.slice(0, MAX_TRANSCRIPT_CHARS));
+}
+function isClaudeAvailable() {
+  try {
+    const { execSync } = require("child_process");
+    const homedir = require("os").homedir();
+    const extraPaths = [
+      `${homedir}/.asdf/shims`,
+      `${homedir}/.asdf/installs/nodejs/24.2.0/bin`,
+      "/usr/local/bin",
+      "/opt/homebrew/bin"
+    ];
+    const env = { ...process.env, PATH: [...extraPaths, process.env.PATH || ""].join(":") };
+    execSync("which claude", { stdio: "ignore", timeout: 3e3, env });
+    return true;
+  } catch {
+    return false;
+  }
+}
+function getClaudePath() {
+  const homedir = require("os").homedir();
+  const candidates = [
+    `${homedir}/.asdf/installs/nodejs/24.2.0/bin/claude`,
+    `${homedir}/.asdf/shims/claude`,
+    "/usr/local/bin/claude",
+    "/opt/homebrew/bin/claude"
+  ];
+  const fs = require("fs");
+  for (const p of candidates) {
+    try {
+      if (fs.existsSync(p)) return p;
+    } catch {
+    }
+  }
+  return "claude";
+}
+var OLLAMA_MODEL = "exaone3.5:7.8b";
+var OLLAMA_TIMEOUT_MS = 18e4;
+function isOllamaAvailable() {
+  try {
+    const { execSync } = require("child_process");
+    execSync("ollama list", { stdio: "ignore", timeout: 5e3 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+function summarizeWithOllama(prompt) {
+  return new Promise((resolve) => {
+    try {
+      const { execFile } = require("child_process");
+      execFile(
+        "ollama",
+        ["run", OLLAMA_MODEL, prompt],
+        { timeout: OLLAMA_TIMEOUT_MS, maxBuffer: 10 * 1024 * 1024 },
+        (error, stdout, stderr) => {
+          if (error) {
+            console.warn("[Summarizer] Ollama failed:", error.message);
+            resolve({ success: false, summary: "", engine: "ollama" });
+            return;
+          }
+          const output = stdout.trim();
+          if (output) {
+            console.log(`[Summarizer] Summary generated via Ollama/${OLLAMA_MODEL} (${output.length} chars).`);
+            resolve({ success: true, summary: output, engine: "ollama" });
+          } else {
+            resolve({ success: false, summary: "", engine: "ollama" });
+          }
+        }
+      );
+    } catch (err) {
+      console.warn("[Summarizer] Failed to execute Ollama:", err);
+      resolve({ success: false, summary: "", engine: "none" });
+    }
+  });
+}
+async function summarize(segments) {
+  const transcript = formatTranscript(segments);
+  if (!transcript) {
+    console.log("[Summarizer] Transcript is empty \u2014 skipping summary.");
+    return { success: false, summary: "", engine: "none", reason: "no-transcript" };
+  }
+  if (!isClaudeAvailable()) {
+    console.log("[Summarizer] Claude CLI not found \u2014 trying Ollama...");
+    if (isOllamaAvailable()) {
+      const prompt2 = buildPrompt(transcript);
+      return summarizeWithOllama(prompt2);
+    }
+    console.log("[Summarizer] Ollama not found \u2014 skipping summary.");
+    return { success: false, summary: "", engine: "none", reason: "engine-missing" };
+  }
+  const prompt = buildPrompt(transcript);
+  return new Promise((resolve) => {
+    try {
+      const { execFile } = require("child_process");
+      const claudePath = getClaudePath();
+      const homedir = require("os").homedir();
+      const extraPaths = [
+        `${homedir}/.asdf/shims`,
+        `${homedir}/.asdf/installs/nodejs/24.2.0/bin`,
+        "/usr/local/bin",
+        "/opt/homebrew/bin"
+      ];
+      const env = { ...process.env, PATH: [...extraPaths, process.env.PATH || ""].join(":") };
+      const child = execFile(
+        claudePath,
+        ["-p", prompt],
+        { timeout: SUMMARY_TIMEOUT_MS, maxBuffer: 10 * 1024 * 1024, env },
+        (error, stdout, stderr) => {
+          if (error) {
+            console.warn("[Summarizer] Claude CLI failed:", error.message);
+            resolve({ success: false, summary: "", engine: "claude" });
+            return;
+          }
+          const output = stdout.trim();
+          if (output) {
+            console.log(`[Summarizer] Summary generated via Claude CLI (${output.length} chars).`);
+            resolve({ success: true, summary: output, engine: "claude" });
+          } else {
+            console.warn("[Summarizer] Claude CLI returned empty output.");
+            resolve({ success: false, summary: "", engine: "claude" });
+          }
+        }
+      );
+    } catch (err) {
+      console.warn("[Summarizer] Failed to execute Claude CLI:", err);
+      resolve({ success: false, summary: "", engine: "none" });
+    }
+  });
+}
+
+// src/side-panel.ts
 var SIDE_PANEL_VIEW_TYPE = "meetnote-side-panel";
-var MeetNoteSidePanel = class extends import_obsidian3.ItemView {
+var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
   constructor(leaf, plugin) {
     super(leaf);
     this.refreshInterval = null;
+    this.headerRefreshInterval = null;
     this.processing = false;
+    // 자동 처리 큐 — 현재 처리 중일 때 추가 클릭은 이 큐에 쌓이고,
+    // processRecording finally에서 다음 항목을 자동으로 꺼내 처리한다.
+    this.processingQueue = [];
     this.serverProcess = null;
     this.selectedWavPath = "";
     // WAV path for speaker mapping context
@@ -1132,6 +1405,13 @@ var MeetNoteSidePanel = class extends import_obsidian3.ItemView {
     await this.render();
   }
   async onClose() {
+    this.clearHeaderRefresh();
+  }
+  clearHeaderRefresh() {
+    if (this.headerRefreshInterval !== null) {
+      clearInterval(this.headerRefreshInterval);
+      this.headerRefreshInterval = null;
+    }
   }
   async render() {
     if (this.rendering) return;
@@ -1150,23 +1430,35 @@ var MeetNoteSidePanel = class extends import_obsidian3.ItemView {
     const headerRow = headerSection.createDiv({ cls: "meetnote-panel-header" });
     const titleEl = headerRow.createEl("span", { cls: "meetnote-panel-title" });
     const logoIcon = titleEl.createEl("span", { cls: "meetnote-logo-icon" });
-    (0, import_obsidian3.setIcon)(logoIcon, "mic");
+    (0, import_obsidian4.setIcon)(logoIcon, "mic");
     titleEl.createEl("span", { text: " MeetNote " });
     titleEl.createEl("span", { text: `v${this.plugin.manifest.version}`, cls: "meetnote-version" });
-    const headerActions = headerRow.createDiv({ cls: "meetnote-header-actions" });
+    const headerRight = headerRow.createDiv({ cls: "meetnote-header-right" });
+    const headerActions = headerRight.createDiv({ cls: "meetnote-header-actions" });
     const serverOnline = await this.checkServerHealth();
-    const statusLabel = serverOnline ? `\u25CF ${this.getServerLabel()}` : "\u25CF \uC624\uD504\uB77C\uC778";
-    headerActions.createEl("span", {
-      text: statusLabel,
-      cls: serverOnline ? "meetnote-status-dot-online" : "meetnote-status-dot-offline"
-    });
+    const ssoEnabledForStatus = serverOnline ? await this.plugin.ssoAuth.isSSOEnabled() : false;
+    const ssoLoggedInForStatus = !ssoEnabledForStatus || !!this.plugin.settings.ssoUserId;
+    let statusLabel;
+    let statusCls;
+    if (!serverOnline) {
+      statusLabel = "\u25CF \uC624\uD504\uB77C\uC778";
+      statusCls = "meetnote-status-dot-offline";
+    } else if (!ssoLoggedInForStatus) {
+      statusLabel = "\u25CF \uB85C\uADF8\uC778 \uD544\uC694";
+      statusCls = "meetnote-status-dot-offline";
+    } else {
+      statusLabel = `\u25CF ${this.getServerLabel()}`;
+      statusCls = "meetnote-status-dot-online";
+    }
+    headerActions.createEl("span", { text: statusLabel, cls: statusCls });
     if (serverOnline) {
       const isRecording = this.plugin.isRecording;
+      const isPaused = this.plugin.isPaused;
       const recBtn = headerActions.createEl("button", {
-        text: isRecording ? "\u23F9" : "\u{1F399}",
         cls: "meetnote-header-btn",
         attr: { title: isRecording ? "\uB179\uC74C \uC911\uC9C0" : "\uB179\uC74C \uC2DC\uC791" }
       });
+      (0, import_obsidian4.setIcon)(recBtn, isRecording ? "square" : "mic");
       recBtn.addEventListener("click", () => {
         this.app.commands.executeCommandById(
           isRecording ? "meetnote:stop-recording" : "meetnote:start-recording"
@@ -1174,147 +1466,99 @@ var MeetNoteSidePanel = class extends import_obsidian3.ItemView {
         setTimeout(() => this.render(), 1e3);
       });
     }
-    const dashBtn = headerActions.createEl("button", { text: "\u{1F4CA}", cls: "meetnote-header-btn", attr: { title: "\uD68C\uC758 \uB300\uC2DC\uBCF4\uB4DC" } });
+    if (this.plugin.isRecording) {
+      const pauseBtn = headerActions.createEl("button", {
+        cls: "meetnote-header-btn",
+        attr: { title: this.plugin.isPaused ? "\uB179\uC74C \uC7AC\uAC1C" : "\uB179\uC74C \uC77C\uC2DC\uC911\uC9C0" }
+      });
+      (0, import_obsidian4.setIcon)(pauseBtn, this.plugin.isPaused ? "play" : "pause");
+      pauseBtn.addEventListener("click", () => {
+        if (this.plugin.isPaused) {
+          this.plugin.resumeRecording();
+        } else {
+          this.plugin.pauseRecording();
+        }
+      });
+    }
+    const ssoEnabled = ssoEnabledForStatus;
+    const ssoLoggedIn = ssoLoggedInForStatus;
+    if (serverOnline && ssoEnabled && ssoLoggedIn) {
+      const userId = this.plugin.settings.ssoUserId;
+      const ssoRow = headerRight.createDiv({ cls: "meetnote-sso-row" });
+      ssoRow.createEl("span", { text: userId, cls: "meetnote-sso-user" });
+      const logoutBtn = ssoRow.createEl("button", {
+        text: "\uB85C\uADF8\uC544\uC6C3",
+        cls: "meetnote-header-btn"
+      });
+      logoutBtn.addEventListener("click", async () => {
+        await this.plugin.ssoAuth.logout();
+      });
+    }
+    const dashBtn = headerActions.createEl("button", { cls: "meetnote-header-btn", attr: { title: "\uD68C\uC758 \uB300\uC2DC\uBCF4\uB4DC" } });
+    (0, import_obsidian4.setIcon)(dashBtn, "bar-chart-2");
     dashBtn.addEventListener("click", () => {
       this.app.commands.executeCommandById("meetnote:meeting-dashboard");
     });
-    const refreshBtn = headerActions.createEl("button", { text: "\u21BB", cls: "meetnote-header-btn" });
+    const refreshBtn = headerActions.createEl("button", { cls: "meetnote-header-btn", attr: { title: "\uC0C8\uB85C\uACE0\uCE68" } });
+    (0, import_obsidian4.setIcon)(refreshBtn, "refresh-cw");
     refreshBtn.addEventListener("click", () => this.render());
-    let pendingCount = 0;
-    try {
-      const resp = await this.api(`/recordings/pending?user_id=${encodeURIComponent(this.plugin.settings.emailFromAddress)}`);
-      const recordings = (resp.recordings || []).sort((a, b) => b.created - a.created);
-      pendingCount = recordings.length;
-      const pendingContent = this.createCollapsibleSection(container, "pending", "\uB300\uAE30 \uC911", pendingCount > 0 ? `${pendingCount}` : void 0);
-      if (recordings.length === 0) {
-        pendingContent.createEl("p", { text: "\uB300\uAE30 \uC911\uC778 \uB179\uC74C\uC774 \uC5C6\uC2B5\uB2C8\uB2E4.", cls: "meetnote-empty" });
-      } else {
-        const listContainer = pendingContent.createDiv({ cls: "meetnote-recording-list" });
-        for (const rec of recordings) {
-          const item = listContainer.createDiv({ cls: "meetnote-recording-item" });
-          const info = item.createDiv({ cls: "meetnote-recording-info" });
-          if (rec.document_name) {
-            const titleEl2 = info.createEl("a", { text: rec.document_name, cls: "meetnote-recording-title" });
-            titleEl2.addEventListener("click", async (e) => {
-              e.preventDefault();
-              const docPath = rec.document_path || "";
-              if (docPath) {
-                const file = this.app.vault.getAbstractFileByPath(docPath);
-                if (file) {
-                  await this.app.workspace.getLeaf().openFile(file);
-                }
-              }
-            });
-          }
-          const date = new Date(rec.created * 1e3);
-          const dateStr = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")} ${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
-          const estMinutes = Math.ceil(rec.duration_minutes * 0.2 + 3);
-          info.createEl("div", { text: `${dateStr} \xB7 ${rec.duration_minutes}\uBD84 \xB7 \uC608\uC0C1 \uCC98\uB9AC\uC2DC\uAC04 ~${estMinutes}\uBD84`, cls: "meetnote-recording-meta" });
-          const btnGroup = item.createDiv({ cls: "meetnote-btn-group" });
-          const btn = btnGroup.createEl("button", { text: "\uCC98\uB9AC", cls: "meetnote-process-btn" });
-          btn.addEventListener("click", () => this.processRecording(rec, btn));
-          const delBtn = btnGroup.createEl("button", { text: "\uC0AD\uC81C", cls: "meetnote-delete-btn" });
-          delBtn.addEventListener("click", async () => {
-            const docName = rec.document_name || rec.filename;
-            const confirmed = confirm(`"${docName}" \uB179\uC74C \uBC0F \uAD00\uB828 \uD30C\uC77C\uC744 \uBAA8\uB450 \uC0AD\uC81C\uD558\uC2DC\uACA0\uC2B5\uB2C8\uAE4C?
-
-\uC0AD\uC81C \uB300\uC0C1:
-- \uB179\uC74C \uD30C\uC77C (WAV)
-- \uBA54\uD0C0\uB370\uC774\uD130
-- \uC5F0\uACB0\uB41C \uB9C8\uD06C\uB2E4\uC6B4 \uBB38\uC11C`);
-            if (!confirmed) return;
-            try {
-              await this.api("/recordings/delete", {
-                method: "POST",
-                body: { wav_path: rec.path }
-              });
-              if (rec.document_path) {
-                const file = this.app.vault.getAbstractFileByPath(rec.document_path);
-                if (file) {
-                  await this.app.vault.delete(file);
-                }
-              }
-              new import_obsidian3.Notice(`${docName} \uC0AD\uC81C \uC644\uB8CC`);
-              await this.render();
-            } catch {
-              new import_obsidian3.Notice("\uC0AD\uC81C \uC2E4\uD328");
-            }
-          });
-        }
-        if (recordings.length > 3) {
-          pendingContent.createEl("div", { text: `\u2193 ${recordings.length - 3}\uAC74 \uB354\uBCF4\uAE30 (\uC2A4\uD06C\uB864)`, cls: "meetnote-scroll-hint" });
-        }
-      }
-    } catch (err) {
-      container.createEl("p", { text: "\uC11C\uBC84\uC5D0 \uC5F0\uACB0\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.", cls: "meetnote-error" });
+    if (serverOnline && ssoEnabled && !ssoLoggedIn) {
+      const loginPrompt = container.createDiv({ cls: "meetnote-login-prompt" });
+      loginPrompt.createEl("h2", { text: "\uB85C\uADF8\uC778\uC774 \uD544\uC694\uD569\uB2C8\uB2E4", cls: "meetnote-login-title" });
+      loginPrompt.createEl("p", {
+        text: "MeetNote\uB97C \uC0AC\uC6A9\uD558\uB824\uBA74 SSO \uB85C\uADF8\uC778\uC774 \uD544\uC694\uD569\uB2C8\uB2E4.",
+        cls: "meetnote-login-desc"
+      });
+      const loginBtn = loginPrompt.createEl("button", {
+        text: "\uB85C\uADF8\uC778",
+        cls: "mod-cta meetnote-login-btn"
+      });
+      loginBtn.addEventListener("click", async () => {
+        await this.plugin.ssoAuth.login();
+      });
+      return;
     }
-    try {
-      const allResp = await this.api(`/recordings/all?user_id=${encodeURIComponent(this.plugin.settings.emailFromAddress)}`);
-      const allRecs = allResp.recordings || [];
-      const completed = allRecs.filter((r) => r.processed).sort((a, b) => b.created - a.created).slice(0, 10);
-      if (completed.length > 0) {
-        const completedContent = this.createCollapsibleSection(container, "completed", "\uCD5C\uADFC \uD68C\uC758", `${completed.length}`);
-        const completedList = completedContent.createDiv({ cls: "meetnote-recording-list" });
-        for (const rec of completed) {
-          const item = completedList.createDiv({ cls: "meetnote-recording-item meetnote-completed" });
-          const info = item.createDiv({ cls: "meetnote-recording-info" });
-          if (rec.document_name) {
-            const titleEl2 = info.createEl("a", { text: rec.document_name, cls: "meetnote-recording-title" });
-            titleEl2.addEventListener("click", async (e) => {
-              e.preventDefault();
-              const docPath = rec.document_path || "";
-              if (docPath) {
-                const file = this.app.vault.getAbstractFileByPath(docPath);
-                if (file) {
-                  await this.app.workspace.getLeaf().openFile(file);
-                }
-              }
-            });
-          }
-          const date = new Date(rec.created * 1e3);
-          const dateStr = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")} ${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
-          const statusIcon = rec.unregistered_speakers && rec.unregistered_speakers > 0 ? "\u26A0" : "\u2713";
-          const statusText = rec.unregistered_speakers && rec.unregistered_speakers > 0 ? `${dateStr} \xB7 ${rec.duration_minutes}\uBD84 ${statusIcon} \uBBF8\uB4F1\uB85D ${rec.unregistered_speakers}\uBA85` : `${dateStr} \xB7 ${rec.duration_minutes}\uBD84 \u2713`;
-          info.createEl("div", { text: statusText, cls: "meetnote-recording-meta" });
-          const btnGroup = item.createDiv({ cls: "meetnote-btn-group" });
-          const mapBtn = btnGroup.createEl("button", { text: "\uCC38\uC11D\uC790", cls: "meetnote-process-btn" });
-          mapBtn.addEventListener("click", async () => {
-            this.selectedWavPath = rec.path;
-            this.selectedDocName = rec.document_name || rec.filename;
-            const docPath = rec.document_path || "";
-            if (docPath) {
-              const file = this.app.vault.getAbstractFileByPath(docPath);
-              if (file) {
-                await this.app.workspace.getLeaf().openFile(file);
-              }
-            }
-            await this.render();
-          });
-          const requeueBtn = btnGroup.createEl("button", { text: "\uC7AC\uCC98\uB9AC", cls: "meetnote-edit-btn" });
-          requeueBtn.addEventListener("click", async () => {
-            const confirmed = confirm("\uC7AC\uCC98\uB9AC\uD558\uBA74 \uAE30\uC874 \uD654\uC790 \uB9E4\uD551 \uBC0F \uCC38\uC11D\uC790 \uC815\uBCF4\uAC00 \uCD08\uAE30\uD654\uB429\uB2C8\uB2E4.\n\uACC4\uC18D\uD558\uC2DC\uACA0\uC2B5\uB2C8\uAE4C?");
-            if (!confirmed) return;
-            try {
-              await this.api("/recordings/requeue", {
-                method: "POST",
-                body: { wav_path: rec.path }
-              });
-              new import_obsidian3.Notice("\uB300\uAE30 \uC911\uC73C\uB85C \uC774\uB3D9\uB428");
-              await this.render();
-            } catch {
-              new import_obsidian3.Notice("\uC774\uB3D9 \uC2E4\uD328");
-            }
-          });
-        }
-        if (completed.length > 3) {
-          completedContent.createEl("div", { text: `\u2193 ${completed.length - 3}\uAC74 \uB354\uBCF4\uAE30 (\uC2A4\uD06C\uB864)`, cls: "meetnote-scroll-hint" });
-        }
+    if (serverOnline && this.plugin.isRecording) {
+      const wsConnected = this.plugin.backendClient?.connected ?? serverOnline;
+      if (!wsConnected) {
+        const warnBanner = headerSection.createDiv({ cls: "meetnote-rec-status meetnote-rec-warn" });
+        warnBanner.createEl("span", {
+          text: "\u26A0 \uC11C\uBC84 \uC5F0\uACB0 \uB04A\uAE40 \u2014 \uC624\uB514\uC624 \uC720\uC2E4 \uC704\uD5D8. \uC11C\uBC84 \uC0C1\uD0DC\uB97C \uD655\uC778\uD558\uC138\uC694."
+        });
       }
-    } catch {
+      const recStatus = headerSection.createDiv({ cls: `meetnote-rec-status ${this.plugin.isPaused ? "" : "meetnote-rec-pulse"}` });
+      const recStatusText = recStatus.createEl("span");
+      const wsConnectedForTimer = this.plugin.backendClient?.connected ?? serverOnline;
+      const updateHeaderTime = () => {
+        const elapsed = Math.floor(this.plugin.getRecordedElapsedMs() / 1e3);
+        const mm = String(Math.floor(elapsed / 60)).padStart(2, "0");
+        const ss = String(elapsed % 60).padStart(2, "0");
+        const disconnectMark = wsConnectedForTimer ? "" : " \u26A0";
+        recStatusText.setText(this.plugin.isPaused ? `\u23F8 \uC77C\uC2DC\uC911\uC9C0 ${mm}:${ss}${disconnectMark}` : `\u{1F534} \uB179\uC74C \uC911 ${mm}:${ss}${disconnectMark}`);
+      };
+      updateHeaderTime();
+      this.clearHeaderRefresh();
+      if (!this.plugin.isPaused) {
+        this.headerRefreshInterval = setInterval(() => {
+          if (!this.plugin.isRecording || this.plugin.isPaused) {
+            this.clearHeaderRefresh();
+            return;
+          }
+          updateHeaderTime();
+        }, 1e3);
+      }
+    } else {
+      this.clearHeaderRefresh();
+    }
+    if (!serverOnline) {
+      const offlineBanner = container.createDiv({ cls: "meetnote-offline-banner" });
+      offlineBanner.createEl("span", { text: "\uC11C\uBC84\uC5D0 \uC5F0\uACB0\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4. \uC11C\uBC84\uB97C \uC2DC\uC791\uD558\uACE0 \uC0C8\uB85C\uACE0\uCE68\uD558\uC138\uC694." });
+      return;
     }
     if (this.processing) {
       const progressSection = container.createDiv({ cls: "meetnote-progress-section" });
-      const title = this.processingDocName ? `\uCC98\uB9AC \uC911: ${this.processingDocName}` : "\uCC98\uB9AC \uC911...";
+      const queueSuffix = this.processingQueue.length > 0 ? ` (+${this.processingQueue.length}\uAC74 \uB300\uAE30)` : "";
+      const title = this.processingDocName ? `\uCC98\uB9AC \uC911: ${this.processingDocName}${queueSuffix}` : `\uCC98\uB9AC \uC911...${queueSuffix}`;
       progressSection.createEl("h4", { text: title });
       const stageEl = progressSection.createEl("div", { text: "\uC900\uBE44 \uC911...", cls: "meetnote-progress-stage" });
       const progressBar = progressSection.createDiv({ cls: "meetnote-progress" });
@@ -1335,211 +1579,388 @@ var MeetNoteSidePanel = class extends import_obsidian3.ItemView {
         }
       }, 2e3);
     }
-    const speakerContent = this.createCollapsibleSection(container, "speakers", "\uD68C\uC758 \uCC38\uC11D\uC790");
-    if (this.cachedNames.length === 0) {
-      this.cachedNames = await this.loadSuggestNames();
-    }
+    let pendingCount = 0;
     try {
-      if (this.selectedWavPath) {
-        if (this.selectedDocName) {
-          speakerContent.createEl("div", { text: `\u{1F4CB} ${this.selectedDocName}`, cls: "meetnote-speaker-context" });
-        }
-        const wavParam = `?wav_path=${encodeURIComponent(this.selectedWavPath)}`;
-        const lastResp = await this.api(`/speakers/last-meeting${wavParam}`);
-        const lastMeeting = lastResp;
-        const speakerInputs = [];
-        const rawEmailMap = lastMeeting.speaker_email_map || {};
-        const speakerEmailMap = {};
-        for (const label of lastMeeting.available_labels) {
-          const name = lastMeeting.speaker_map[label] || label;
-          speakerEmailMap[name] = rawEmailMap[label] || "";
-        }
-        const emailCheckboxes = [];
-        if (lastMeeting.available_labels.length > 0) {
-          speakerContent.createEl("div", { text: "\u{1F399} \uC74C\uC131 \uC778\uC2DD", cls: "meetnote-subsection" });
-          for (const label of lastMeeting.available_labels) {
-            const displayName = lastMeeting.speaker_map[label] || label;
-            const isUnregistered = displayName.startsWith("\uD654\uC790");
-            const email = speakerEmailMap[displayName] || "";
-            const row = speakerContent.createDiv({ cls: "meetnote-participant-row" });
-            const cb = row.createEl("input", { type: "checkbox", cls: "meetnote-participant-cb" });
-            if (email) {
-              cb.checked = true;
-              emailCheckboxes.push({ email, checkbox: cb });
-            } else {
-              cb.disabled = true;
-            }
-            const nameCol = row.createDiv({ cls: "meetnote-participant-name" });
-            nameCol.createEl("span", { text: displayName });
-            if (!isUnregistered) {
-              if (email) nameCol.createEl("span", { text: ` (${email})`, cls: "meetnote-speaker-email" });
-              nameCol.createEl("span", { text: " \u2713", cls: "meetnote-matched" });
-            }
-            const actionCol = row.createDiv({ cls: "meetnote-participant-action" });
-            const inputWrapper = actionCol.createDiv({ cls: "meetnote-input-wrapper" });
-            const nameInput = inputWrapper.createEl("input", { type: "text", placeholder: isUnregistered ? "\uC774\uB984 \uC785\uB825" : "\uBCC0\uACBD\uD560 \uC774\uB984", cls: "meetnote-speaker-input" });
-            const emailInput = actionCol.createEl("input", { type: "text", placeholder: "\uC774\uBA54\uC77C", cls: "meetnote-speaker-input" });
-            if (!isUnregistered) {
-              nameInput.style.display = "none";
-              emailInput.style.display = "none";
-              const editBtn = actionCol.createEl("button", { text: "\uC218\uC815", cls: "meetnote-edit-btn" });
-              editBtn.addEventListener("click", () => {
-                nameInput.style.display = "";
-                emailInput.style.display = "";
-                editBtn.style.display = "none";
-                speakerInputs.push({ label, currentName: displayName, nameInput, emailInput });
-                this.addAutoSuggest(inputWrapper, nameInput, emailInput);
-              });
-            } else {
-              speakerInputs.push({ label, currentName: displayName, nameInput, emailInput });
-              this.addAutoSuggest(inputWrapper, nameInput, emailInput);
-            }
+      const resp = await this.api(`/recordings/pending?user_id=${encodeURIComponent(this.plugin.settings.emailFromAddress)}`);
+      const recordings = (resp.recordings || []).sort((a, b) => b.created - a.created);
+      pendingCount = recordings.length;
+      const pendingContent = this.createCollapsibleSection(container, "pending", "\uB300\uAE30 \uC911", pendingCount > 0 ? `${pendingCount}` : void 0);
+      if (recordings.length === 0) {
+        const emptyGuide = pendingContent.createDiv({ cls: "meetnote-empty-guide" });
+        const guideBtn = emptyGuide.createEl("button", { cls: "meetnote-guide-btn" });
+        (0, import_obsidian4.setIcon)(guideBtn, "mic");
+        guideBtn.appendText(" \uB179\uC74C\uC744 \uC2DC\uC791\uD574\uBCF4\uC138\uC694");
+        guideBtn.addEventListener("click", () => {
+          this.app.commands.executeCommandById("meetnote:start-recording");
+          setTimeout(() => this.render(), 1e3);
+        });
+      } else {
+        const listContainer = pendingContent.createDiv({ cls: "meetnote-recording-list" });
+        for (const rec of recordings) {
+          const item = listContainer.createDiv({ cls: "meetnote-recording-item" });
+          const info = item.createDiv({ cls: "meetnote-recording-info" });
+          const docDisplayName = rec.document_name || rec.filename || new Date(rec.created * 1e3).toLocaleDateString("ko-KR");
+          {
+            const titleEl2 = info.createEl("a", { text: docDisplayName, cls: "meetnote-recording-title" });
+            titleEl2.addEventListener("click", async (e) => {
+              e.preventDefault();
+              await this.openRecordingDocument(rec);
+            });
           }
-        }
-        if (lastMeeting.available_labels.length > 0) {
-          const btnRow = speakerContent.createDiv({ cls: "meetnote-batch-register" });
-          const batchBtn = btnRow.createEl("button", { text: "\uC74C\uC131 \uCC38\uC11D\uC790 \uC800\uC7A5", cls: "meetnote-register-btn meetnote-batch-btn" });
-          batchBtn.addEventListener("click", async () => {
-            const emptyInputs = speakerInputs.filter(
-              (s) => s.currentName.startsWith("\uD654\uC790") && !s.nameInput.value.trim()
-            );
-            if (emptyInputs.length > 0) {
-              const names = emptyInputs.map((s) => s.currentName).join(", ");
-              new import_obsidian3.Notice(`${names}\uC758 \uC774\uB984\uC744 \uC785\uB825\uD574\uC8FC\uC138\uC694.`);
-              emptyInputs[0].nameInput.focus();
-              return;
-            }
-            const wavPath = lastMeeting.wav_path || this.selectedWavPath || "";
-            let count = 0;
-            for (const { label, currentName, nameInput, emailInput } of speakerInputs) {
-              const newName = nameInput.value.trim();
-              if (!newName || newName === currentName) continue;
-              try {
-                if (currentName.startsWith("\uD654\uC790")) {
-                  await this.api("/speakers/register", { method: "POST", body: { speaker_label: label, name: newName, email: emailInput.value.trim(), wav_path: wavPath } });
-                } else {
-                  await this.api("/speakers/reassign", { method: "POST", body: { wav_path: wavPath, speaker_label: label, old_name: currentName, new_name: newName, new_email: emailInput.value.trim() } });
+          const date = new Date(rec.created * 1e3);
+          const dateStr = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")} ${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+          const estMinutes = Math.ceil(rec.duration_minutes * 0.2 + 3);
+          info.createEl("div", { text: `${dateStr} \xB7 ${rec.duration_minutes}\uBD84 \xB7 \uC608\uC0C1 \uCC98\uB9AC\uC2DC\uAC04 ~${estMinutes}\uBD84`, cls: "meetnote-recording-meta" });
+          const btnGroup = item.createDiv({ cls: "meetnote-btn-group" });
+          if (rec.document_path) {
+            const continueBtn = btnGroup.createEl("button", { text: "\uC774\uC5B4 \uB179\uC74C", cls: "meetnote-edit-btn" });
+            continueBtn.addEventListener("click", async () => {
+              await this.plugin.startContinueRecording(rec.path, rec.document_path || "");
+              setTimeout(() => this.render(), 1e3);
+            });
+          }
+          const queueIdx = this.processingQueue.findIndex((q) => q.path === rec.path);
+          const isProcessingThis = this.processing && this.processingDocName === (rec.document_name || rec.filename);
+          let btnText = "\uCC98\uB9AC";
+          if (isProcessingThis) btnText = "\uCC98\uB9AC \uC911...";
+          else if (queueIdx >= 0) btnText = `\uB300\uAE30 \uC911 #${queueIdx + 1}`;
+          const btn = btnGroup.createEl("button", { text: btnText, cls: "meetnote-process-btn" });
+          if (isProcessingThis || queueIdx >= 0) btn.setAttribute("disabled", "true");
+          btn.addEventListener("click", () => this.processRecording(rec, btn));
+          const delBtn = btnGroup.createEl("button", { text: "\uC0AD\uC81C", cls: "meetnote-delete-btn" });
+          delBtn.addEventListener("click", () => {
+            const docName = rec.document_name || rec.filename;
+            this.showConfirmModal(
+              `"${docName}" \uC0AD\uC81C`,
+              "\uB179\uC74C \uD30C\uC77C(WAV), \uBA54\uD0C0\uB370\uC774\uD130, \uC5F0\uACB0\uB41C \uB9C8\uD06C\uB2E4\uC6B4 \uBB38\uC11C\uAC00 \uBAA8\uB450 \uC0AD\uC81C\uB429\uB2C8\uB2E4.",
+              async () => {
+                try {
+                  await this.api("/recordings/delete", {
+                    method: "POST",
+                    body: { wav_path: rec.path }
+                  });
+                  if (rec.document_path) {
+                    const file = this.app.vault.getAbstractFileByPath(rec.document_path);
+                    if (file) {
+                      await this.app.vault.delete(file);
+                    }
+                  }
+                  new import_obsidian4.Notice(`${docName} \uC0AD\uC81C \uC644\uB8CC`);
+                  await this.render();
+                } catch {
+                  new import_obsidian4.Notice("\uC0AD\uC81C \uC2E4\uD328");
                 }
-                count++;
-              } catch {
               }
-            }
-            if (count > 0) {
-              new import_obsidian3.Notice(`${count}\uBA85 \uCC98\uB9AC \uC644\uB8CC!`);
-              await this.render();
-            } else {
-              new import_obsidian3.Notice("\uBCC0\uACBD\uD560 \uC774\uB984\uC744 \uC785\uB825\uD558\uC138\uC694.");
-            }
+            );
           });
         }
-        speakerContent.createEl("div", { text: "\u{1F464} \uC218\uB3D9 \uCD94\uAC00", cls: "meetnote-subsection" });
+        if (recordings.length > 3) {
+          listContainer.addClass("meetnote-list-scrollable");
+        }
+      }
+    } catch (err) {
+    }
+    try {
+      const userId = this.plugin.settings.emailFromAddress;
+      const allResp = await this.api(`/recordings/all?user_id=${encodeURIComponent(userId)}`);
+      const allRecs = allResp.recordings || [];
+      const completed = allRecs.filter((r) => r.processed).sort((a, b) => b.created - a.created);
+      if (userId) {
         try {
-          const manualResp = await this.api(`/participants/manual?wav_path=${encodeURIComponent(this.selectedWavPath)}`);
-          const manualList = manualResp.participants || [];
-          for (const p of manualList) {
-            const row = speakerContent.createDiv({ cls: "meetnote-participant-row" });
-            const cb = row.createEl("input", { type: "checkbox", cls: "meetnote-participant-cb" });
-            if (p.email) {
-              cb.checked = true;
-              emailCheckboxes.push({ email: p.email, checkbox: cb });
-            } else {
-              cb.disabled = true;
-            }
-            const nameCol = row.createDiv({ cls: "meetnote-participant-name" });
-            nameCol.createEl("span", { text: p.name });
-            if (p.email) nameCol.createEl("span", { text: ` (${p.email})`, cls: "meetnote-speaker-email" });
-            const actionCol = row.createDiv({ cls: "meetnote-participant-action" });
-            const removeBtn = actionCol.createEl("button", { text: "\uC0AD\uC81C", cls: "meetnote-delete-btn" });
-            removeBtn.addEventListener("click", async () => {
-              await this.api("/participants/remove", { method: "POST", body: { wav_path: this.selectedWavPath, name: p.name } });
-              await this.updateDocumentParticipants();
-              new import_obsidian3.Notice(`${p.name} \uC81C\uAC70\uB428`);
-              await this.render();
+          const unfilteredResp = await this.api(`/recordings/all`);
+          const unfilteredRecs = unfilteredResp.recordings || [];
+          const hidden = unfilteredRecs.length - allRecs.length;
+          if (hidden > 0) {
+            const hint = container.createDiv({ cls: "meetnote-userid-hint" });
+            hint.createEl("span", {
+              text: `\uB2E4\uB978 \uBC1C\uC2E0\uC790 \uC774\uBA54\uC77C\uB85C \uB9CC\uB4E0 \uB179\uC74C ${hidden}\uAC74\uC774 \uC228\uACA8\uC838 \uC788\uC2B5\uB2C8\uB2E4. \uC124\uC815\uC758 '\uBC1C\uC2E0\uC790 \uC774\uBA54\uC77C'\uC744 \uD655\uC778\uD558\uC138\uC694.`
             });
           }
         } catch {
         }
-        const addBtnRow = speakerContent.createDiv({ cls: "meetnote-batch-register" });
-        const addWrapper = addBtnRow.createDiv({ cls: "meetnote-input-wrapper" });
-        const addInput = addWrapper.createEl("input", { type: "text", placeholder: "\uC774\uB984 \uC785\uB825", cls: "meetnote-speaker-input" });
-        const addEmailInput = addBtnRow.createEl("input", { type: "text", placeholder: "\uC774\uBA54\uC77C", cls: "meetnote-speaker-input" });
-        this.addAutoSuggest(addWrapper, addInput, addEmailInput);
-        const addBtn = addBtnRow.createEl("button", { text: "\uCD94\uAC00", cls: "meetnote-register-btn meetnote-batch-btn" });
-        addBtn.addEventListener("click", async () => {
-          const name = addInput.value.trim();
-          if (!name) {
-            new import_obsidian3.Notice("\uC774\uB984\uC744 \uC785\uB825\uD558\uC138\uC694.");
-            return;
-          }
-          const resp = await this.api("/participants/add", { method: "POST", body: { wav_path: this.selectedWavPath, name, email: addEmailInput.value.trim() } });
-          if (resp.ok) {
-            await this.updateDocumentParticipants();
-            new import_obsidian3.Notice(`${name} \uCD94\uAC00\uB428`);
-            await this.render();
-          } else {
-            new import_obsidian3.Notice(resp.message || "\uCD94\uAC00 \uC2E4\uD328");
-          }
-        });
-        if (emailCheckboxes.length > 0) {
-          const emailBtnRow = speakerContent.createDiv({ cls: "meetnote-batch-register" });
-          const emailBtn = emailBtnRow.createEl("button", { text: "\u{1F4E7} \uC120\uD0DD\uD55C \uCC38\uC11D\uC790\uC5D0\uAC8C \uD68C\uC758\uB85D \uC804\uC1A1", cls: "meetnote-register-btn meetnote-batch-btn" });
-          emailBtn.addEventListener("click", async () => {
-            const selected = emailCheckboxes.filter((c) => c.checkbox.checked).map((c) => c.email);
-            if (selected.length === 0) {
-              new import_obsidian3.Notice("\uC804\uC1A1\uD560 \uCC38\uC11D\uC790\uB97C \uC120\uD0DD\uD558\uC138\uC694.");
-              return;
-            }
-            const fromAddress = this.plugin.settings.emailFromAddress;
-            if (!fromAddress) {
-              new import_obsidian3.Notice("\uC124\uC815\uC5D0\uC11C \uBC1C\uC2E0\uC790 \uC774\uBA54\uC77C\uC744 \uC785\uB825\uD558\uC138\uC694.");
-              return;
-            }
-            const docPath = await this.getSelectedDocPath();
-            if (!docPath) {
-              new import_obsidian3.Notice("\uBB38\uC11C \uACBD\uB85C\uB97C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
-              return;
-            }
-            const file = this.app.vault.getAbstractFileByPath(docPath);
-            if (!file) {
-              new import_obsidian3.Notice("\uBB38\uC11C\uB97C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
-              return;
-            }
-            const content = await this.app.vault.read(file);
-            const meetnoteMatch = content.match(/<!-- meetnote-start -->\s*\n([\s\S]*?)(?=## 녹취록|<!-- meetnote-end -->)/);
-            const emailBody = meetnoteMatch ? meetnoteMatch[1].trim() : content.slice(0, 3e3);
-            const docName = file.basename;
-            emailBtn.setText("\uC804\uC1A1 \uC911...");
-            emailBtn.setAttribute("disabled", "true");
-            try {
-              const vaultBasePath = this.app.vault.adapter?.basePath || "";
-              const vaultFilePath = vaultBasePath ? `${vaultBasePath}/${docPath}` : "";
-              const resp = await this.api("/email/send", {
-                method: "POST",
-                body: {
-                  recipients: selected,
-                  from_address: fromAddress,
-                  subject: `[MeetNote] ${docName}`,
-                  body: emailBody,
-                  vault_file_path: vaultFilePath,
-                  include_gitlab_link: this.plugin.settings.gitlabLinkEnabled
-                }
-              });
-              if (resp.ok) {
-                new import_obsidian3.Notice(`${resp.sent.length}\uBA85\uC5D0\uAC8C \uC804\uC1A1 \uC644\uB8CC!`);
-              } else {
-                new import_obsidian3.Notice(`\uC804\uC1A1 \uC2E4\uD328: ${resp.failed?.length || 0}\uBA85`);
+      }
+      if (completed.length > 0) {
+        const completedContent = this.createCollapsibleSection(container, "completed", "\uCD5C\uADFC \uD68C\uC758", `${completed.length}`);
+        const completedList = completedContent.createDiv({ cls: "meetnote-recording-list" });
+        for (const rec of completed) {
+          const item = completedList.createDiv({ cls: "meetnote-recording-item" });
+          const info = item.createDiv({ cls: "meetnote-recording-info" });
+          const cDocName = rec.document_name || rec.filename || new Date(rec.created * 1e3).toLocaleDateString("ko-KR");
+          const titleEl2 = info.createEl("a", { text: cDocName, cls: "meetnote-recording-title" });
+          titleEl2.addEventListener("click", async (e) => {
+            e.preventDefault();
+            await this.openRecordingDocument(rec);
+          });
+          const date = new Date(rec.created * 1e3);
+          const dateStr = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")} ${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+          const hasUnregistered = rec.unregistered_speakers && rec.unregistered_speakers > 0;
+          const statusText = hasUnregistered ? `${dateStr} \xB7 ${rec.duration_minutes}\uBD84 \xB7 \u26A0 \uBBF8\uB4F1\uB85D ${rec.unregistered_speakers}\uBA85` : `${dateStr} \xB7 ${rec.duration_minutes}\uBD84 \xB7 \u2713 \uC644\uB8CC`;
+          info.createEl("div", { text: statusText, cls: "meetnote-recording-meta" });
+          const btnGroup = item.createDiv({ cls: "meetnote-btn-group" });
+          const mapBtn = btnGroup.createEl("button", { text: "\uCC38\uC11D\uC790", cls: "meetnote-process-btn" });
+          mapBtn.addEventListener("click", async () => {
+            this.selectedWavPath = rec.path;
+            this.selectedDocName = rec.document_name || rec.filename;
+            const docPath = rec.document_path || "";
+            if (docPath) {
+              const file = this.app.vault.getAbstractFileByPath(docPath);
+              if (file) {
+                await this.app.workspace.getLeaf().openFile(file);
               }
-            } catch {
-              new import_obsidian3.Notice("\uC804\uC1A1 \uC2E4\uD328: \uC11C\uBC84 \uC624\uB958");
-            } finally {
-              emailBtn.setText("\u{1F4E7} \uC120\uD0DD\uD55C \uCC38\uC11D\uC790\uC5D0\uAC8C \uD68C\uC758\uB85D \uC804\uC1A1");
-              emailBtn.removeAttribute("disabled");
             }
+            await this.render();
+          });
+          const requeueBtn = btnGroup.createEl("button", { text: "\uC7AC\uCC98\uB9AC", cls: "meetnote-edit-btn" });
+          requeueBtn.addEventListener("click", () => {
+            this.showConfirmModal(
+              "\uC7AC\uCC98\uB9AC \uD655\uC778",
+              "\uAE30\uC874 \uD654\uC790 \uB9E4\uD551 \uBC0F \uCC38\uC11D\uC790 \uC815\uBCF4\uAC00 \uCD08\uAE30\uD654\uB429\uB2C8\uB2E4.",
+              async () => {
+                try {
+                  await this.api("/recordings/requeue", {
+                    method: "POST",
+                    body: { wav_path: rec.path }
+                  });
+                  new import_obsidian4.Notice("\uB300\uAE30 \uC911\uC73C\uB85C \uC774\uB3D9\uB428");
+                  await this.render();
+                } catch {
+                  new import_obsidian4.Notice("\uC774\uB3D9 \uC2E4\uD328");
+                }
+              }
+            );
+          });
+          const resummarizeBtn = btnGroup.createEl("button", { text: "\uC694\uC57D \uC7AC\uC0DD\uC131", cls: "meetnote-edit-btn" });
+          resummarizeBtn.addEventListener("click", async () => {
+            await this.resummarizeFromDocument(rec, resummarizeBtn);
           });
         }
-      } else {
-        speakerContent.createEl("p", { text: "\uCD5C\uADFC \uD68C\uC758\uC5D0\uC11C '\uAD00\uB9AC' \uBC84\uD2BC\uC744 \uB20C\uB7EC\uC8FC\uC138\uC694.", cls: "meetnote-empty" });
+        if (completed.length > 3) {
+          completedList.addClass("meetnote-list-scrollable");
+        }
       }
+    } catch {
+    }
+    if (this.selectedWavPath) {
+      try {
+        const checkResp = await this.api(`/recordings/all`);
+        const exists = (checkResp.recordings || []).some((r) => r.path === this.selectedWavPath);
+        if (!exists) {
+          this.selectedWavPath = "";
+          this.selectedDocName = "";
+        }
+      } catch {
+      }
+    }
+    if (this.selectedWavPath) {
+      const speakerContent = this.createCollapsibleSection(container, "speakers", "\uD68C\uC758 \uCC38\uC11D\uC790");
+      if (this.cachedNames.length === 0) {
+        this.cachedNames = await this.loadSuggestNames();
+      }
+      try {
+        {
+          if (this.selectedDocName) {
+            speakerContent.createEl("div", { text: `\u{1F4CB} ${this.selectedDocName}`, cls: "meetnote-speaker-context" });
+          }
+          const wavParam = `?wav_path=${encodeURIComponent(this.selectedWavPath)}`;
+          const lastResp = await this.api(`/speakers/last-meeting${wavParam}`);
+          const lastMeeting = lastResp;
+          const speakerInputs = [];
+          const rawEmailMap = lastMeeting.speaker_email_map || {};
+          const speakerEmailMap = {};
+          for (const label of lastMeeting.available_labels) {
+            const name = lastMeeting.speaker_map[label] || label;
+            speakerEmailMap[name] = rawEmailMap[label] || "";
+          }
+          const emailCheckboxes = [];
+          if (lastMeeting.available_labels.length > 0) {
+            speakerContent.createEl("div", { text: "\u{1F399} \uC74C\uC131 \uC778\uC2DD", cls: "meetnote-subsection" });
+            for (const label of lastMeeting.available_labels) {
+              const displayName = lastMeeting.speaker_map[label] || label;
+              const isUnregistered = displayName.startsWith("\uD654\uC790");
+              const email = speakerEmailMap[displayName] || "";
+              const row = speakerContent.createDiv({ cls: "meetnote-participant-row" });
+              const cb = row.createEl("input", { type: "checkbox", cls: "meetnote-participant-cb" });
+              if (email) {
+                cb.checked = true;
+                emailCheckboxes.push({ email, checkbox: cb });
+              } else {
+                cb.disabled = true;
+              }
+              const nameCol = row.createDiv({ cls: "meetnote-participant-name" });
+              nameCol.createEl("span", { text: displayName });
+              if (!isUnregistered) {
+                if (email) nameCol.createEl("span", { text: ` (${email})`, cls: "meetnote-speaker-email" });
+                nameCol.createEl("span", { text: " \u2713", cls: "meetnote-matched" });
+              }
+              const actionCol = row.createDiv({ cls: "meetnote-participant-action" });
+              const inputWrapper = actionCol.createDiv({ cls: "meetnote-input-wrapper" });
+              const nameInput = inputWrapper.createEl("input", { type: "text", placeholder: isUnregistered ? "\uC774\uB984 \uC785\uB825" : "\uBCC0\uACBD\uD560 \uC774\uB984", cls: "meetnote-speaker-input" });
+              const emailInput = actionCol.createEl("input", { type: "text", placeholder: "\uC774\uBA54\uC77C", cls: "meetnote-speaker-input" });
+              if (!isUnregistered) {
+                nameInput.style.display = "none";
+                emailInput.style.display = "none";
+                const editBtn = actionCol.createEl("button", { text: "\uC218\uC815", cls: "meetnote-edit-btn" });
+                editBtn.addEventListener("click", () => {
+                  nameInput.style.display = "";
+                  emailInput.style.display = "";
+                  editBtn.style.display = "none";
+                  speakerInputs.push({ label, currentName: displayName, nameInput, emailInput });
+                  this.addAutoSuggest(inputWrapper, nameInput, emailInput);
+                });
+              } else {
+                speakerInputs.push({ label, currentName: displayName, nameInput, emailInput });
+                this.addAutoSuggest(inputWrapper, nameInput, emailInput);
+              }
+            }
+          }
+          if (lastMeeting.available_labels.length > 0) {
+            const btnRow = speakerContent.createDiv({ cls: "meetnote-batch-register" });
+            const batchBtn = btnRow.createEl("button", { text: "\uC74C\uC131 \uCC38\uC11D\uC790 \uC800\uC7A5", cls: "meetnote-register-btn meetnote-batch-btn" });
+            batchBtn.addEventListener("click", async () => {
+              const emptyInputs = speakerInputs.filter(
+                (s) => s.currentName.startsWith("\uD654\uC790") && !s.nameInput.value.trim()
+              );
+              if (emptyInputs.length > 0) {
+                const names = emptyInputs.map((s) => s.currentName).join(", ");
+                new import_obsidian4.Notice(`${names}\uC758 \uC774\uB984\uC744 \uC785\uB825\uD574\uC8FC\uC138\uC694.`);
+                emptyInputs[0].nameInput.focus();
+                return;
+              }
+              const wavPath = lastMeeting.wav_path || this.selectedWavPath || "";
+              let count = 0;
+              for (const { label, currentName, nameInput, emailInput } of speakerInputs) {
+                const newName = nameInput.value.trim();
+                if (!newName || newName === currentName) continue;
+                try {
+                  if (currentName.startsWith("\uD654\uC790")) {
+                    await this.api("/speakers/register", { method: "POST", body: { speaker_label: label, name: newName, email: emailInput.value.trim(), wav_path: wavPath } });
+                  } else {
+                    await this.api("/speakers/reassign", { method: "POST", body: { wav_path: wavPath, speaker_label: label, old_name: currentName, new_name: newName, new_email: emailInput.value.trim() } });
+                  }
+                  count++;
+                } catch {
+                }
+              }
+              if (count > 0) {
+                await this.sweepSpeakerLabelsInDocument(speakerInputs);
+                await this.updateDocumentParticipants();
+                new import_obsidian4.Notice(`${count}\uBA85 \uCC98\uB9AC \uC644\uB8CC!`);
+                await this.render();
+              } else {
+                new import_obsidian4.Notice("\uBCC0\uACBD\uD560 \uC774\uB984\uC744 \uC785\uB825\uD558\uC138\uC694.");
+              }
+            });
+          }
+          speakerContent.createEl("div", { text: "\u{1F464} \uC218\uB3D9 \uCD94\uAC00", cls: "meetnote-subsection" });
+          try {
+            const manualResp = await this.api(`/participants/manual?wav_path=${encodeURIComponent(this.selectedWavPath)}`);
+            const manualList = manualResp.participants || [];
+            for (const p of manualList) {
+              const row = speakerContent.createDiv({ cls: "meetnote-participant-row" });
+              const cb = row.createEl("input", { type: "checkbox", cls: "meetnote-participant-cb" });
+              if (p.email) {
+                cb.checked = true;
+                emailCheckboxes.push({ email: p.email, checkbox: cb });
+              } else {
+                cb.disabled = true;
+              }
+              const nameCol = row.createDiv({ cls: "meetnote-participant-name" });
+              nameCol.createEl("span", { text: p.name });
+              if (p.email) nameCol.createEl("span", { text: ` (${p.email})`, cls: "meetnote-speaker-email" });
+              const actionCol = row.createDiv({ cls: "meetnote-participant-action" });
+              const removeBtn = actionCol.createEl("button", { text: "\uC0AD\uC81C", cls: "meetnote-delete-btn" });
+              removeBtn.addEventListener("click", async () => {
+                await this.api("/participants/remove", { method: "POST", body: { wav_path: this.selectedWavPath, name: p.name } });
+                await this.updateDocumentParticipants();
+                new import_obsidian4.Notice(`${p.name} \uC81C\uAC70\uB428`);
+                await this.render();
+              });
+            }
+          } catch {
+          }
+          const addBtnRow = speakerContent.createDiv({ cls: "meetnote-batch-register" });
+          const addWrapper = addBtnRow.createDiv({ cls: "meetnote-input-wrapper" });
+          const addInput = addWrapper.createEl("input", { type: "text", placeholder: "\uC774\uB984 \uC785\uB825", cls: "meetnote-speaker-input" });
+          const addEmailInput = addBtnRow.createEl("input", { type: "text", placeholder: "\uC774\uBA54\uC77C", cls: "meetnote-speaker-input" });
+          this.addAutoSuggest(addWrapper, addInput, addEmailInput);
+          const addBtn = addBtnRow.createEl("button", { text: "\uCD94\uAC00", cls: "meetnote-register-btn meetnote-batch-btn" });
+          addBtn.addEventListener("click", async () => {
+            const name = addInput.value.trim();
+            if (!name) {
+              new import_obsidian4.Notice("\uC774\uB984\uC744 \uC785\uB825\uD558\uC138\uC694.");
+              return;
+            }
+            const resp = await this.api("/participants/add", { method: "POST", body: { wav_path: this.selectedWavPath, name, email: addEmailInput.value.trim() } });
+            if (resp.ok) {
+              await this.updateDocumentParticipants();
+              new import_obsidian4.Notice(`${name} \uCD94\uAC00\uB428`);
+              await this.render();
+            } else {
+              new import_obsidian4.Notice(resp.message || "\uCD94\uAC00 \uC2E4\uD328");
+            }
+          });
+          if (emailCheckboxes.length > 0) {
+            const emailBtnRow = speakerContent.createDiv({ cls: "meetnote-batch-register" });
+            const emailBtn = emailBtnRow.createEl("button", { text: "\u{1F4E7} \uC120\uD0DD\uD55C \uCC38\uC11D\uC790\uC5D0\uAC8C \uD68C\uC758\uB85D \uC804\uC1A1", cls: "meetnote-register-btn meetnote-batch-btn" });
+            emailBtn.addEventListener("click", async () => {
+              const selected = emailCheckboxes.filter((c) => c.checkbox.checked).map((c) => c.email);
+              if (selected.length === 0) {
+                new import_obsidian4.Notice("\uC804\uC1A1\uD560 \uCC38\uC11D\uC790\uB97C \uC120\uD0DD\uD558\uC138\uC694.");
+                return;
+              }
+              const fromAddress = this.plugin.settings.emailFromAddress;
+              if (!fromAddress) {
+                new import_obsidian4.Notice("\uC124\uC815\uC5D0\uC11C \uBC1C\uC2E0\uC790 \uC774\uBA54\uC77C\uC744 \uC785\uB825\uD558\uC138\uC694.");
+                return;
+              }
+              const docPath = await this.getSelectedDocPath();
+              if (!docPath) {
+                new import_obsidian4.Notice("\uBB38\uC11C \uACBD\uB85C\uB97C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
+                return;
+              }
+              const file = this.app.vault.getAbstractFileByPath(docPath);
+              if (!file) {
+                new import_obsidian4.Notice("\uBB38\uC11C\uB97C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
+                return;
+              }
+              const content = await this.app.vault.read(file);
+              const meetnoteMatch = content.match(/<!-- meetnote-start -->\s*\n([\s\S]*?)(?=## 녹취록|<!-- meetnote-end -->)/);
+              const emailBody = meetnoteMatch ? meetnoteMatch[1].trim() : content.slice(0, 3e3);
+              const docName = file.basename;
+              emailBtn.setText("\uC804\uC1A1 \uC911...");
+              emailBtn.setAttribute("disabled", "true");
+              try {
+                const vaultBasePath = this.app.vault.adapter?.basePath || "";
+                const vaultFilePath = vaultBasePath ? `${vaultBasePath}/${docPath}` : "";
+                const resp = await this.api("/email/send", {
+                  method: "POST",
+                  body: {
+                    recipients: selected,
+                    from_address: fromAddress,
+                    subject: `[MeetNote] ${docName}`,
+                    body: emailBody,
+                    vault_file_path: vaultFilePath,
+                    include_gitlab_link: this.plugin.settings.gitlabLinkEnabled
+                  }
+                });
+                if (resp.ok) {
+                  new import_obsidian4.Notice(`${resp.sent.length}\uBA85\uC5D0\uAC8C \uC804\uC1A1 \uC644\uB8CC!`);
+                } else {
+                  new import_obsidian4.Notice(`\uC804\uC1A1 \uC2E4\uD328: ${resp.failed?.length || 0}\uBA85`);
+                }
+              } catch {
+                new import_obsidian4.Notice("\uC804\uC1A1 \uC2E4\uD328: \uC11C\uBC84 \uC624\uB958");
+              } finally {
+                emailBtn.setText("\u{1F4E7} \uC120\uD0DD\uD55C \uCC38\uC11D\uC790\uC5D0\uAC8C \uD68C\uC758\uB85D \uC804\uC1A1");
+                emailBtn.removeAttribute("disabled");
+              }
+            });
+          }
+        }
+      } catch (err) {
+      }
+    }
+    try {
       const allSpeakersResp = await this.api("/speakers");
       const allDbSpeakers = allSpeakersResp || [];
       const dbContent = this.createCollapsibleSection(container, "speaker-db", "\uC74C\uC131 \uB4F1\uB85D \uC0AC\uC6A9\uC790", `${allDbSpeakers.length}\uBA85`);
@@ -1564,8 +1985,7 @@ var MeetNoteSidePanel = class extends import_obsidian3.ItemView {
           const detailParts = [];
           if (s.email) detailParts.push(s.email);
           if (s.last_matched_at) {
-            const d = s.last_matched_at.slice(0, 10);
-            detailParts.push(`\uCD5C\uADFC \uB9E4\uCE6D ${d}`);
+            detailParts.push(`\uCD5C\uADFC \uB9E4\uCE6D ${s.last_matched_at.slice(0, 10)}`);
           } else {
             detailParts.push("\uB9E4\uCE6D \uC774\uB825 \uC5C6\uC74C");
           }
@@ -1583,36 +2003,35 @@ var MeetNoteSidePanel = class extends import_obsidian3.ItemView {
             saveBtn.addEventListener("click", async () => {
               const newName = nameInput.value.trim();
               if (!newName) {
-                new import_obsidian3.Notice("\uC774\uB984\uC744 \uC785\uB825\uD558\uC138\uC694.");
+                new import_obsidian4.Notice("\uC774\uB984\uC744 \uC785\uB825\uD558\uC138\uC694.");
                 return;
               }
               try {
-                await this.api(`/speakers/${s.id}`, {
-                  method: "PUT",
-                  body: { name: newName, email: emailInput.value.trim() }
-                });
-                new import_obsidian3.Notice(`${newName} \uC218\uC815 \uC644\uB8CC`);
+                await this.api(`/speakers/${s.id}`, { method: "PUT", body: { name: newName, email: emailInput.value.trim() } });
+                new import_obsidian4.Notice(`${newName} \uC218\uC815 \uC644\uB8CC`);
                 await this.render();
               } catch {
-                new import_obsidian3.Notice("\uC218\uC815 \uC2E4\uD328");
+                new import_obsidian4.Notice("\uC218\uC815 \uC2E4\uD328");
               }
             });
             const cancelBtn = btnCol.createEl("button", { text: "\uCDE8\uC18C", cls: "meetnote-delete-btn" });
-            cancelBtn.addEventListener("click", () => renderSpeakerList(speakers));
+            cancelBtn.addEventListener("click", () => renderSpeakerList(allDbSpeakers));
           });
           const delBtn = btnCol.createEl("button", { text: "\uC0AD\uC81C", cls: "meetnote-delete-btn" });
-          delBtn.addEventListener("click", async () => {
-            const confirmed = confirm(`"${s.name}"\uC744(\uB97C) \uC74C\uC131 \uB4F1\uB85D\uC5D0\uC11C \uC0AD\uC81C\uD558\uC2DC\uACA0\uC2B5\uB2C8\uAE4C?
-
-\uC0AD\uC81C \uD6C4 \uD574\uB2F9 \uC0AC\uC6A9\uC790\uB294 \uB2E4\uC74C \uD68C\uC758\uC5D0\uC11C \uC790\uB3D9 \uC778\uC2DD\uB418\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.`);
-            if (!confirmed) return;
-            try {
-              await this.api(`/speakers/${s.id}`, { method: "DELETE" });
-              new import_obsidian3.Notice(`${s.name} \uC0AD\uC81C\uB428`);
-              await this.render();
-            } catch {
-              new import_obsidian3.Notice("\uC0AD\uC81C \uC2E4\uD328");
-            }
+          delBtn.addEventListener("click", () => {
+            this.showConfirmModal(
+              `"${s.name}" \uC0AD\uC81C`,
+              "\uC0AD\uC81C \uD6C4 \uD574\uB2F9 \uC0AC\uC6A9\uC790\uB294 \uB2E4\uC74C \uD68C\uC758\uC5D0\uC11C \uC790\uB3D9 \uC778\uC2DD\uB418\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.",
+              async () => {
+                try {
+                  await this.api(`/speakers/${s.id}`, { method: "DELETE" });
+                  new import_obsidian4.Notice(`${s.name} \uC0AD\uC81C\uB428`);
+                  await this.render();
+                } catch {
+                  new import_obsidian4.Notice("\uC0AD\uC81C \uC2E4\uD328");
+                }
+              }
+            );
           });
         }
       };
@@ -1627,9 +2046,12 @@ var MeetNoteSidePanel = class extends import_obsidian3.ItemView {
           ));
         }
       });
-    } catch (err) {
-      container.createEl("p", { text: "\uC11C\uBC84 \uC5F0\uACB0 \uD544\uC694", cls: "meetnote-error" });
+    } catch {
     }
+  }
+  showConfirmModal(title, message, onConfirm) {
+    const modal = new ConfirmModal(this.app, title, message, onConfirm);
+    modal.open();
   }
   /**
    * Create a collapsible section with toggle header.
@@ -1664,8 +2086,16 @@ var MeetNoteSidePanel = class extends import_obsidian3.ItemView {
     return content;
   }
   async processRecording(rec, btn) {
+    if (this.processingQueue.some((q) => q.path === rec.path)) {
+      new import_obsidian4.Notice("\uC774\uBBF8 \uB300\uAE30\uC5F4\uC5D0 \uC788\uC2B5\uB2C8\uB2E4.");
+      return;
+    }
     if (this.processing) {
-      new import_obsidian3.Notice("\uB2E4\uB978 \uD68C\uC758\uB97C \uCC98\uB9AC \uC911\uC785\uB2C8\uB2E4. \uC644\uB8CC \uD6C4 \uB2E4\uC2DC \uC2DC\uB3C4\uD574\uC8FC\uC138\uC694.");
+      this.processingQueue.push(rec);
+      new import_obsidian4.Notice(
+        `\uB300\uAE30\uC5F4 \uCD94\uAC00: ${rec.document_name || rec.filename} (${this.processingQueue.length}\uBC88\uC9F8)`
+      );
+      await this.render();
       return;
     }
     let vaultFilePath = "";
@@ -1679,7 +2109,7 @@ var MeetNoteSidePanel = class extends import_obsidian3.ItemView {
     if (!vaultFilePath) {
       const activeFile = this.app.workspace.getActiveFile();
       if (!activeFile || activeFile.extension !== "md") {
-        new import_obsidian3.Notice("\uD68C\uC758\uB85D\uC744 \uC791\uC131\uD560 \uB9C8\uD06C\uB2E4\uC6B4 \uBB38\uC11C\uB97C \uBA3C\uC800 \uC5F4\uC5B4\uC8FC\uC138\uC694.");
+        new import_obsidian4.Notice("\uD68C\uC758\uB85D\uC744 \uC791\uC131\uD560 \uB9C8\uD06C\uB2E4\uC6B4 \uBB38\uC11C\uB97C \uBA3C\uC800 \uC5F4\uC5B4\uC8FC\uC138\uC694.");
         return;
       }
       const adapter = this.app.vault.adapter;
@@ -1692,7 +2122,7 @@ var MeetNoteSidePanel = class extends import_obsidian3.ItemView {
     await this.render();
     const docName = this.processingDocName;
     const estMinutes = Math.ceil(rec.duration_minutes * 0.2 + 3);
-    new import_obsidian3.Notice(`\uCC98\uB9AC \uC2DC\uC791: ${docName} (\uC608\uC0C1 ~${estMinutes}\uBD84)`);
+    new import_obsidian4.Notice(`\uCC98\uB9AC \uC2DC\uC791: ${docName} (\uC608\uC0C1 ~${estMinutes}\uBD84)`);
     this.plugin.statusBar.setProgress("\uC900\uBE44 \uC911", 0);
     const progressTimer = setInterval(async () => {
       try {
@@ -1729,65 +2159,16 @@ var MeetNoteSidePanel = class extends import_obsidian3.ItemView {
               this.plugin.statusBar.setProgress("\uC694\uC57D \uC0DD\uC131 \uC911", 95);
               if (finalSegments.length > 0) {
                 const result = await summarize(finalSegments);
-                if (result.success && result.summary) {
-                  await this.app.vault.process(file, (content) => {
-                    const summaryMatch = result.summary.match(/### 요약\n([\s\S]*?)(?=\n### |$)/);
-                    const decisionsMatch = result.summary.match(/### 주요 결정사항\n([\s\S]*?)(?=\n### |$)/);
-                    const actionsMatch = result.summary.match(/### 액션아이템\n([\s\S]*?)(?=\n### |$)/);
-                    const tagsMatch = result.summary.match(/### 태그\n([\s\S]*?)(?=\n### |\n---|$)/);
-                    let updated = content;
-                    if (summaryMatch) {
-                      updated = updated.replace(
-                        /### 요약\n\n\(요약 생성 중\.\.\.\)/,
-                        `### \uC694\uC57D
-${summaryMatch[1].trimEnd()}`
-                      );
-                    }
-                    if (decisionsMatch) {
-                      updated = updated.replace(
-                        /### 주요 결정사항\n\n\(요약 생성 중\.\.\.\)/,
-                        `### \uC8FC\uC694 \uACB0\uC815\uC0AC\uD56D
-${decisionsMatch[1].trimEnd()}`
-                      );
-                    }
-                    if (actionsMatch) {
-                      updated = updated.replace(
-                        /### 액션아이템\n\n\(요약 생성 중\.\.\.\)/,
-                        `### \uC561\uC158\uC544\uC774\uD15C
-${actionsMatch[1].trimEnd()}`
-                      );
-                    }
-                    if (tagsMatch) {
-                      updated = updated.replace(
-                        /### 태그\n\n\(요약 생성 중\.\.\.\)/,
-                        `### \uD0DC\uADF8
-${tagsMatch[1].trimEnd()}`
-                      );
-                    }
-                    if (updated === content) {
-                      updated = updated.replace(
-                        /### 요약\n\n\(요약 생성 중\.\.\.\)\n\n### 주요 결정사항\n\n\(요약 생성 중\.\.\.\)\n\n### 액션아이템\n\n\(요약 생성 중\.\.\.\)\n\n### 태그\n\n\(요약 생성 중\.\.\.\)/,
-                        result.summary.trim()
-                      );
-                    }
-                    return updated;
-                  });
-                  hasSummary = true;
-                } else if (result.engine === "none") {
-                  await this.app.vault.process(file, (content) => {
-                    return content.replace(/\(요약 생성 중\.\.\.\)/g, "(\uC5C6\uC74C)");
-                  });
-                  new import_obsidian3.Notice("Claude CLI\uAC00 \uC124\uCE58\uB418\uC5B4 \uC788\uC9C0 \uC54A\uC544 \uC694\uC57D\uC744 \uC0DD\uB7B5\uD569\uB2C8\uB2E4.", 5e3);
-                }
+                const applied = await applySummaryToVault(this.app, file, result);
+                hasSummary = applied.ok;
               }
             } catch (err) {
               console.error("[MeetNote] Summary generation failed:", err);
-              try {
-                await this.app.vault.process(file, (content) => {
-                  return content.replace(/\(요약 생성 중\.\.\.\)/g, "(\uC5C6\uC74C)");
-                });
-              } catch {
-              }
+              await applySummaryToVault(this.app, file, {
+                success: false,
+                summary: "",
+                engine: "claude"
+              });
             }
             try {
               const { MeetingWriter: MeetingWriter2 } = await Promise.resolve().then(() => (init_writer(), writer_exports));
@@ -1813,20 +2194,24 @@ ${tagsMatch[1].trimEnd()}`
         const parts = [`\uCC98\uB9AC \uC644\uB8CC! (${elapsedStr})`, `${resp.segments}\uAC1C \uC138\uADF8\uBA3C\uD2B8`];
         if (hasSummary) parts.push("\uC694\uC57D \uD3EC\uD568");
         if (linkedCount > 0) parts.push(`${linkedCount}\uAC1C \uC5F0\uAD00 \uD68C\uC758 \uB9C1\uD06C`);
-        new import_obsidian3.Notice(parts.join("\n"), 8e3);
+        new import_obsidian4.Notice(parts.join("\n"), 8e3);
         this.selectedWavPath = rec.path;
         this.selectedDocName = rec.document_name || rec.filename;
       } else {
-        new import_obsidian3.Notice(`\uCC98\uB9AC \uC2E4\uD328: ${resp.message}`, 1e4);
+        new import_obsidian4.Notice(`\uCC98\uB9AC \uC2E4\uD328: ${resp.message}`, 1e4);
       }
     } catch (err) {
-      new import_obsidian3.Notice("\uCC98\uB9AC \uC2E4\uD328: \uC11C\uBC84 \uC624\uB958\n\uB2E4\uC2DC \uC2DC\uB3C4\uD574\uC8FC\uC138\uC694.", 1e4);
+      new import_obsidian4.Notice("\uCC98\uB9AC \uC2E4\uD328: \uC11C\uBC84 \uC624\uB958\n\uB2E4\uC2DC \uC2DC\uB3C4\uD574\uC8FC\uC138\uC694.", 1e4);
     } finally {
       clearInterval(progressTimer);
       this.plugin.statusBar.setIdle();
       this.processing = false;
       this.processingDocName = "";
       await this.render();
+      if (this.processingQueue.length > 0) {
+        const nextRec = this.processingQueue.shift();
+        void this.processRecording(nextRec, document.createElement("button"));
+      }
     }
   }
   async checkServerHealth() {
@@ -1843,6 +2228,87 @@ ${tagsMatch[1].trimEnd()}`
       this.lastHealthData = null;
       return false;
     }
+  }
+  /**
+   * Re-run Claude CLI summary without redoing STT/diarization. Parses the MD
+   * transcript section to reconstruct segments, then calls summarize +
+   * applySummaryToVault. Use case: prompt改善 이후 기존 회의 요약만 갱신.
+   * 전체 재처리(40-60초) 대비 빠름(15-30초) + 화자 등록/수동 참석자/사용자가
+   * 수동 편집한 transcript 모두 보존.
+   */
+  async resummarizeFromDocument(rec, btn) {
+    const docPath = rec.document_path || "";
+    if (!docPath) {
+      new import_obsidian4.Notice("\uC774 \uB179\uC74C\uC5D0 \uC5F0\uACB0\uB41C \uD68C\uC758\uB85D\uC774 \uC5C6\uC2B5\uB2C8\uB2E4.", 5e3);
+      return;
+    }
+    const file = this.app.vault.getAbstractFileByPath(docPath);
+    if (!file) {
+      new import_obsidian4.Notice(`\uD68C\uC758\uB85D \uD30C\uC77C\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4: ${docPath}`, 6e3);
+      return;
+    }
+    const content = await this.app.vault.read(file);
+    const segments = this.parseTranscriptSegments(content);
+    if (segments.length === 0) {
+      new import_obsidian4.Notice("\uB179\uCDE8\uB85D\uC5D0\uC11C segments\uB97C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4. '## \uB179\uCDE8\uB85D' \uC139\uC158 \uD615\uC2DD\uC744 \uD655\uC778\uD574\uC8FC\uC138\uC694.", 8e3);
+      return;
+    }
+    const originalText = btn.textContent || "\uC694\uC57D \uC7AC\uC0DD\uC131";
+    btn.setText("\uC694\uC57D \uC0DD\uC131 \uC911...");
+    btn.setAttribute("disabled", "true");
+    try {
+      const result = await summarize(segments);
+      const applied = await applySummaryToVault(this.app, file, result);
+      if (applied.ok) {
+        new import_obsidian4.Notice("\uC694\uC57D\uC774 \uC7AC\uC0DD\uC131\uB410\uC2B5\uB2C8\uB2E4.", 5e3);
+      }
+    } catch (err) {
+      console.error("[MeetNote] Resummarize failed:", err);
+      new import_obsidian4.Notice("\uC694\uC57D \uC7AC\uC0DD\uC131 \uC911 \uC624\uB958\uAC00 \uBC1C\uC0DD\uD588\uC2B5\uB2C8\uB2E4.", 8e3);
+    } finally {
+      btn.setText(originalText);
+      btn.removeAttribute("disabled");
+    }
+  }
+  /**
+   * Parse the "## 녹취록" section of a meeting MD into FinalSegment[].
+   * Supported format:
+   *   ### HH:MM:SS [~ HH:MM:SS]
+   *   **speaker**: text
+   */
+  parseTranscriptSegments(content) {
+    const transcriptMatch = content.match(/##\s*녹취록\s*\n([\s\S]*?)(?=\n##\s|$)/);
+    if (!transcriptMatch) return [];
+    const body = transcriptMatch[1];
+    const segments = [];
+    const re = /###\s+(\d{1,2}):(\d{2}):(\d{2})(?:\s*~\s*\d{1,2}:\d{2}:\d{2})?\s*\n\*\*(.+?)\*\*:\s*([^\n]+(?:\n(?!###\s|\*\*|##\s)[^\n]+)*)/g;
+    let m;
+    while ((m = re.exec(body)) !== null) {
+      const [, h, mm, s, speaker, text] = m;
+      const timestamp = Number(h) * 3600 + Number(mm) * 60 + Number(s);
+      segments.push({ timestamp, speaker: speaker.trim(), text: text.trim() });
+    }
+    return segments;
+  }
+  /**
+   * Open the MD file for a recording entry. If the document_path is empty
+   * or the file no longer exists in the vault, show a Notice and refresh
+   * the panel so the stale entry can be reconciled with server state.
+   */
+  async openRecordingDocument(rec) {
+    const docPath = rec.document_path || "";
+    if (!docPath) {
+      new import_obsidian4.Notice("\uC774 \uB179\uC74C\uC5D0 \uC5F0\uACB0\uB41C \uD68C\uC758\uB85D \uBB38\uC11C\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4.", 5e3);
+      await this.render();
+      return;
+    }
+    const file = this.app.vault.getAbstractFileByPath(docPath);
+    if (!file) {
+      new import_obsidian4.Notice(`\uD68C\uC758\uB85D \uD30C\uC77C\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4: ${docPath}`, 6e3);
+      await this.render();
+      return;
+    }
+    await this.app.workspace.getLeaf().openFile(file);
   }
   getServerLabel() {
     const url = this.plugin.settings.serverUrl;
@@ -1968,6 +2434,34 @@ ${tagsMatch[1].trimEnd()}`
   getHttpBaseUrl() {
     return this.plugin.settings.serverUrl.replace(/^ws(s?):\/\//, "http$1://").replace(/\/ws\/?$/, "").replace(/\/$/, "");
   }
+  /**
+   * Batch save 후, 문서에 남아있는 "화자N" 라벨을 등록된 실명으로 일괄 치환.
+   *
+   * 서버의 update_document_speaker는 meta speaker_map 기준으로 old/new를 판단하는데,
+   * DB 매칭 결과로 meta에 이미 실명이 들어간 경우 old==new → skip되어 문서의
+   * "화자N"이 그대로 남는다. 이를 플러그인에서 직접 보정.
+   */
+  async sweepSpeakerLabelsInDocument(speakerInputs) {
+    const docPath = await this.getSelectedDocPath();
+    if (!docPath) return;
+    const file = this.app.vault.getAbstractFileByPath(docPath);
+    if (!file) return;
+    try {
+      await this.app.vault.process(file, (content) => {
+        let updated = content;
+        for (const { currentName, nameInput } of speakerInputs) {
+          const newName = nameInput.value.trim();
+          if (!newName || newName === currentName) continue;
+          const escaped = currentName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          const re = new RegExp(escaped + "(?!\\d)", "g");
+          updated = updated.replace(re, newName);
+        }
+        return updated;
+      });
+    } catch (err) {
+      console.error("[MeetNote] sweepSpeakerLabelsInDocument failed:", err);
+    }
+  }
   /** Update document's participants list from meta (auto + manual) */
   async updateDocumentParticipants() {
     const docPath = await this.getSelectedDocPath();
@@ -1988,7 +2482,7 @@ ${tagsMatch[1].trimEnd()}`
         const partLines = allParticipants.map((n) => `  - ${n}`).join("\n");
         if (fm.includes("participants:")) {
           fm = fm.replace(
-            /participants:\n(?:\s+-\s+.+\n?)*/,
+            /participants:\s*\[?\]?\n(?:\s+-\s+.+\n?)*/,
             `participants:
 ${partLines}
 `
@@ -2130,31 +2624,194 @@ ${partLines}
   /** Use native fetch instead of Obsidian requestUrl (works offline/no-internet) */
   async api(path, options) {
     const baseUrl = this.getHttpBaseUrl();
+    const headers = {};
+    if (options?.body) headers["Content-Type"] = "application/json";
+    const ssoToken = this.plugin.settings.ssoToken;
+    if (ssoToken) headers["Authorization"] = `Bearer ${ssoToken}`;
     const resp = await fetch(`${baseUrl}${path}`, {
       method: options?.method || "GET",
-      headers: options?.body ? { "Content-Type": "application/json" } : void 0,
+      headers,
       body: options?.body ? JSON.stringify(options.body) : void 0
     });
+    if (resp.status === 401 && this.plugin.ssoAuth) {
+      new (await import("obsidian")).Notice("\uC138\uC158\uC774 \uB9CC\uB8CC\uB418\uC5C8\uC2B5\uB2C8\uB2E4. \uB2E4\uC2DC \uB85C\uADF8\uC778\uD574\uC8FC\uC138\uC694.");
+      this.plugin.settings.ssoToken = "";
+      await this.plugin.saveSettings();
+    }
     return resp.json();
   }
 };
+var ConfirmModal = class extends import_obsidian4.Modal {
+  constructor(app, title, message, onConfirm) {
+    super(app);
+    this.title = title;
+    this.message = message;
+    this.onConfirm = onConfirm;
+  }
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.createEl("h3", { text: this.title });
+    contentEl.createEl("p", { text: this.message, cls: "meetnote-confirm-message" });
+    const btnRow = contentEl.createDiv({ cls: "meetnote-confirm-actions" });
+    const cancelBtn = btnRow.createEl("button", { text: "\uCDE8\uC18C" });
+    cancelBtn.addEventListener("click", () => this.close());
+    const confirmBtn = btnRow.createEl("button", { text: "\uC0AD\uC81C", cls: "mod-warning" });
+    confirmBtn.addEventListener("click", () => {
+      this.close();
+      this.onConfirm();
+    });
+  }
+  onClose() {
+    this.contentEl.empty();
+  }
+};
+
+// src/auth.ts
+var import_obsidian5 = require("obsidian");
+var POLL_INTERVAL_MS = 1e3;
+var POLL_TIMEOUT_MS = 12e4;
+var SSOAuth = class {
+  constructor(plugin) {
+    this.plugin = plugin;
+  }
+  /** Check if the server has SSO enabled */
+  async isSSOEnabled() {
+    try {
+      const baseUrl = this.getHttpBaseUrl();
+      const resp = await fetch(`${baseUrl}/auth/login-url`);
+      if (resp.status === 501) return false;
+      return resp.ok;
+    } catch {
+      return false;
+    }
+  }
+  /** Get the current stored token */
+  getToken() {
+    return this.plugin.settings.ssoToken || "";
+  }
+  /** Check if we have a valid token */
+  hasToken() {
+    return !!this.plugin.settings.ssoToken;
+  }
+  /** Start the SSO login flow */
+  async login() {
+    const baseUrl = this.getHttpBaseUrl();
+    let loginData;
+    try {
+      const resp = await fetch(`${baseUrl}/auth/login-url`);
+      loginData = await resp.json();
+      if (!loginData.ok) {
+        new import_obsidian5.Notice("SSO login URL \uAC00\uC838\uC624\uAE30 \uC2E4\uD328");
+        return false;
+      }
+    } catch {
+      new import_obsidian5.Notice("\uC11C\uBC84\uC5D0 \uC5F0\uACB0\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4");
+      return false;
+    }
+    window.open(loginData.url);
+    const token = await this.pollForToken(baseUrl, loginData.state);
+    if (!token) {
+      new import_obsidian5.Notice("\uB85C\uADF8\uC778 \uC2DC\uAC04 \uCD08\uACFC. \uB2E4\uC2DC \uC2DC\uB3C4\uD574\uC8FC\uC138\uC694.");
+      return false;
+    }
+    this.plugin.settings.ssoToken = token.token;
+    this.plugin.settings.ssoUserId = token.userId;
+    await this.plugin.saveSettings();
+    this.plugin.reconnectBackend();
+    new import_obsidian5.Notice(`\uB85C\uADF8\uC778 \uC644\uB8CC: ${token.userId}`);
+    return true;
+  }
+  /** Logout — clear token and notify server */
+  async logout() {
+    const token = this.getToken();
+    if (token) {
+      try {
+        const baseUrl = this.getHttpBaseUrl();
+        await fetch(`${baseUrl}/auth/logout`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}` }
+        });
+      } catch {
+      }
+    }
+    this.plugin.settings.ssoToken = "";
+    this.plugin.settings.ssoUserId = "";
+    await this.plugin.saveSettings();
+    this.plugin.reconnectBackend();
+    new import_obsidian5.Notice("\uB85C\uADF8\uC544\uC6C3\uB418\uC5C8\uC2B5\uB2C8\uB2E4.");
+  }
+  /** Poll the server for the session token after browser login */
+  async pollForToken(baseUrl, state) {
+    const deadline = Date.now() + POLL_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      try {
+        const resp = await fetch(`${baseUrl}/auth/token?state=${state}`);
+        if (resp.status === 202) {
+          await sleep(POLL_INTERVAL_MS);
+          continue;
+        }
+        if (resp.ok) {
+          const data = await resp.json();
+          if (data.ok) {
+            return { token: data.token, userId: data.user_id };
+          }
+        }
+        return null;
+      } catch {
+        await sleep(POLL_INTERVAL_MS);
+      }
+    }
+    return null;
+  }
+  getHttpBaseUrl() {
+    const wsUrl = this.plugin.settings.serverUrl;
+    return wsUrl.replace(/^ws:/, "http:").replace(/^wss:/, "https:").replace(/\/ws\/?$/, "");
+  }
+};
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 // src/main.ts
-init_summarizer();
-var MeetNotePlugin = class extends import_obsidian4.Plugin {
+var MeetNotePlugin = class extends import_obsidian6.Plugin {
   constructor() {
     super(...arguments);
     this.isRecording = false;
+    this.isPaused = false;
     this.ribbonIconEl = null;
+    // Test hooks — exposed for E2E specs (S32~S35, S38) + happy-path verification
+    this.parseSummaryText = parseSummaryText;
+    this.applySummaryToVault = applySummaryToVault;
+    this.summarize = summarize;
     this.audioCapture = null;
     this.recordingStartTime = null;
+    // 실제 녹음 경과 시간 (일시중지 시간 제외) — 사이드패널 헤더와 상태바가 모두
+    // 이 값을 읽어 동일한 값을 표시한다. `recordingElapsedMs`는 이전 세그먼트들의
+    // 누적, `recordingSegmentStart`는 현재 실행 중인 세그먼트의 시작 시각.
+    this.recordingElapsedMs = 0;
+    this.recordingSegmentStart = null;
     this._sidePanelRefreshTimer = null;
+    /** Continue recording option — set by side panel "이어 녹음" */
+    this.continueFromWavPath = "";
+    this.continueFromDocPath = "";
+  }
+  /**
+   * 실제 녹음된 시간(ms). 일시중지된 동안은 증가하지 않는다.
+   * 사이드패널 헤더/상태바 모두 이 값을 사용하여 표시를 통일한다.
+   */
+  getRecordedElapsedMs() {
+    if (!this.isRecording) return 0;
+    const base = this.recordingElapsedMs;
+    if (this.recordingSegmentStart === null) return base;
+    return base + (Date.now() - this.recordingSegmentStart);
   }
   async onload() {
     await this.loadSettings();
+    this.ssoAuth = new SSOAuth(this);
     this.backendClient = new BackendClient(this.settings.serverUrl);
     this.writer = new MeetingWriter(this.app);
     this.statusBar = new RecorderStatusBar(this.addStatusBarItem());
+    this.statusBar.setElapsedProvider(() => this.getRecordedElapsedMs());
     this.backendClient.onChunk((segments) => {
       this.writer.appendChunk(segments);
       this.statusBar.addChunk();
@@ -2174,20 +2831,24 @@ var MeetNotePlugin = class extends import_obsidian4.Plugin {
         const result = await summarize(segments);
         if (result.success) {
           summaryText = result.summary;
-        } else if (result.engine === "none") {
-          new import_obsidian4.Notice("Claude CLI\uAC00 \uC124\uCE58\uB418\uC5B4 \uC788\uC9C0 \uC54A\uC544 \uC694\uC57D\uC744 \uC0DD\uB7B5\uD569\uB2C8\uB2E4.", 5e3);
+        } else if (result.reason === "no-transcript") {
+        } else if (result.reason === "engine-missing" || result.engine === "none") {
+          new import_obsidian6.Notice("Claude CLI/Ollama\uAC00 \uC124\uCE58\uB418\uC5B4 \uC788\uC9C0 \uC54A\uC544 \uC694\uC57D\uC744 \uC0DD\uB7B5\uD569\uB2C8\uB2E4.", 5e3);
+        } else {
+          new import_obsidian6.Notice("\uC694\uC57D \uC0DD\uC131\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4. \uCF58\uC194 \uB85C\uADF8\uB97C \uD655\uC778\uD574\uC8FC\uC138\uC694.", 8e3);
         }
       } catch (err) {
         console.error("[MeetNote] \uC694\uC57D \uC0DD\uC131 \uC2E4\uD328:", err);
+        new import_obsidian6.Notice("\uC694\uC57D \uC0DD\uC131 \uC911 \uC624\uB958\uAC00 \uBC1C\uC0DD\uD588\uC2B5\uB2C8\uB2E4.", 8e3);
       }
-      const startTime = this.recordingStartTime ?? /* @__PURE__ */ new Date();
+      const startTime = this.recordingStartTime ? new Date(this.recordingStartTime) : /* @__PURE__ */ new Date();
       const endTime = /* @__PURE__ */ new Date();
       await this.writer.writeFinal(segments, startTime, endTime, summaryText, speakingStats);
       if (this.settings.autoLinkEnabled && this.writer.tags.length > 0) {
         try {
           const linked = await this.writer.linkRelatedMeetings();
           if (linked > 0) {
-            new import_obsidian4.Notice(`${linked}\uAC1C \uC5F0\uAD00 \uD68C\uC758\uB97C \uB9C1\uD06C\uD588\uC2B5\uB2C8\uB2E4.`);
+            new import_obsidian6.Notice(`${linked}\uAC1C \uC5F0\uAD00 \uD68C\uC758\uB97C \uB9C1\uD06C\uD588\uC2B5\uB2C8\uB2E4.`);
           }
         } catch (err) {
           console.error("[MeetNote] \uC5F0\uAD00 \uD68C\uC758 \uB9C1\uD06C \uC2E4\uD328:", err);
@@ -2203,7 +2864,7 @@ var MeetNotePlugin = class extends import_obsidian4.Plugin {
       if (this.writer.tags.length > 0) {
         parts.push(`\uD0DC\uADF8: ${this.writer.tags.slice(0, 5).map((t) => `#${t}`).join(" ")}`);
       }
-      new import_obsidian4.Notice(parts.join("\n"), 8e3);
+      new import_obsidian6.Notice(parts.join("\n"), 8e3);
       this.writer.reset();
       this.recordingStartTime = null;
     }).onStatus((status) => {
@@ -2212,44 +2873,47 @@ var MeetNotePlugin = class extends import_obsidian4.Plugin {
           const leaves = this.app.workspace.getLeavesOfType(SIDE_PANEL_VIEW_TYPE);
           if (leaves.length > 0) {
             const panel = leaves[0].view;
-            panel.render();
+            if (panel && typeof panel.render === "function") panel.render();
           }
         }, 500);
       }
     }).onProgress((stage, percent) => {
       this.statusBar.setProgress(stage, percent);
     }).onError((message) => {
-      new import_obsidian4.Notice(`MeetNote \uC624\uB958: ${message}`);
+      new import_obsidian6.Notice(`MeetNote \uC624\uB958: ${message}`);
       console.error("[MeetNote]", message);
     }).onConnectionChange((connected) => {
       this.statusBar.setConnectionStatus(connected);
       if (connected) {
         console.log("[MeetNote] \uC11C\uBC84\uC5D0 \uC5F0\uACB0\uB418\uC5C8\uC2B5\uB2C8\uB2E4.");
+        if (this.isRecording) {
+          new import_obsidian6.Notice(
+            "\u26A0 \uC11C\uBC84 \uC7AC\uC5F0\uACB0\uB428 \u2014 \uB179\uC74C \uC138\uC158\uC774 \uC720\uC2E4\uB418\uC5C8\uC744 \uC218 \uC788\uC2B5\uB2C8\uB2E4.\n\uB77C\uC774\uBE0C \uC804\uC0AC\uB294 \uBB38\uC11C\uC5D0 \uBCF4\uC874\uB418\uC9C0\uB9CC, \uC624\uB514\uC624(WAV)\uB294 \uC190\uC2E4 \uAC00\uB2A5.\n\uC911\uC9C0 \uBC84\uD2BC\uC744 \uB20C\uB7EC \uD604\uC7AC \uC0C1\uD0DC\uB97C \uC800\uC7A5\uD558\uC138\uC694.",
+            15e3
+          );
+          console.warn("[MeetNote] \uB179\uC74C \uC911 \uC11C\uBC84 \uC7AC\uC5F0\uACB0 \u2014 \uC138\uC158 \uC720\uC2E4 \uAC00\uB2A5");
+        }
         this.pickupPendingResults();
       } else {
         console.log("[MeetNote] \uC11C\uBC84 \uC5F0\uACB0\uC774 \uB04A\uC5B4\uC84C\uC2B5\uB2C8\uB2E4.");
+        if (this.isRecording) {
+          new import_obsidian6.Notice(
+            "\u26A0 \uB179\uC74C \uC911 \uC11C\uBC84 \uC5F0\uACB0 \uB04A\uAE40!\n\uC624\uB514\uC624\uAC00 \uC11C\uBC84\uC5D0 \uC804\uB2EC\uB418\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.\n\uB77C\uC774\uBE0C \uC804\uC0AC\uB294 \uBB38\uC11C\uC5D0 \uACC4\uC18D \uAE30\uB85D\uB418\uC9C0\uB9CC, \uCC98\uB9AC\uC6A9 WAV\uB294 \uC720\uC2E4\uB429\uB2C8\uB2E4.\n\uC11C\uBC84 \uC0C1\uD0DC\uB97C \uD655\uC778\uD558\uC138\uC694.",
+            2e4
+          );
+          console.error("[MeetNote] \uB179\uC74C \uC911 \uC11C\uBC84 \uC5F0\uACB0 \uB04A\uAE40 \u2014 \uC624\uB514\uC624 \uC720\uC2E4 \uC704\uD5D8");
+        }
       }
       if (this._sidePanelRefreshTimer) clearTimeout(this._sidePanelRefreshTimer);
       this._sidePanelRefreshTimer = setTimeout(() => {
         const leaves = this.app.workspace.getLeavesOfType(SIDE_PANEL_VIEW_TYPE);
         if (leaves.length > 0) {
           const panel = leaves[0].view;
-          panel.render();
+          if (panel && typeof panel.render === "function") panel.render();
         }
       }, 2e3);
     });
-    this.backendClient.connect();
-    this.ribbonIconEl = this.addRibbonIcon(
-      "mic",
-      "MeetNote",
-      () => {
-        if (this.isRecording) {
-          this.stopRecording();
-        } else {
-          this.startRecording();
-        }
-      }
-    );
+    this.checkSSOAndConnect();
     this.addCommand({
       id: "start-recording",
       name: "\uB179\uC74C \uC2DC\uC791",
@@ -2259,6 +2923,28 @@ var MeetNotePlugin = class extends import_obsidian4.Plugin {
       id: "stop-recording",
       name: "\uB179\uC74C \uC911\uC9C0",
       callback: () => this.stopRecording()
+    });
+    this.addCommand({
+      id: "pause-recording",
+      name: "\uB179\uC74C \uC77C\uC2DC\uC911\uC9C0",
+      checkCallback: (checking) => {
+        if (this.isRecording && !this.isPaused) {
+          if (!checking) this.pauseRecording();
+          return true;
+        }
+        return false;
+      }
+    });
+    this.addCommand({
+      id: "resume-recording",
+      name: "\uB179\uC74C \uC7AC\uAC1C",
+      checkCallback: (checking) => {
+        if (this.isRecording && this.isPaused) {
+          if (!checking) this.resumeRecording();
+          return true;
+        }
+        return false;
+      }
     });
     this.addCommand({
       id: "search-meetings",
@@ -2273,12 +2959,19 @@ var MeetNotePlugin = class extends import_obsidian4.Plugin {
     this.registerEvent(
       this.app.vault.on("rename", async (file, oldPath) => {
         if (!file.path.endsWith(".md")) return;
+        if (this.isRecording && this.writer.currentFile === file) {
+          this.backendClient.sendUpdateDocument({
+            document_path: file.path,
+            document_name: file.basename
+          });
+          console.log(`[MeetNote] Active recording renamed: ${oldPath} \u2192 ${file.path}`);
+        }
         try {
           const content = await this.app.vault.cachedRead(file);
           if (!content.includes("type: meeting")) return;
           console.log(`[MeetNote] File moved: ${oldPath} \u2192 ${file.path}`);
           const baseUrl = this.getHttpBaseUrl();
-          const resp = await fetch(`${baseUrl}/recordings/update-meta`, {
+          const resp = await this.authFetch(`${baseUrl}/recordings/update-meta`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -2289,6 +2982,10 @@ var MeetNotePlugin = class extends import_obsidian4.Plugin {
           });
           if (resp.ok) {
             console.log("[MeetNote] Meta sync OK:", file.path);
+            const leaves = this.app.workspace.getLeavesOfType(SIDE_PANEL_VIEW_TYPE);
+            for (const leaf of leaves) {
+              leaf.view.render();
+            }
           } else {
             console.warn("[MeetNote] Meta sync failed:", resp.status, await resp.text());
           }
@@ -2310,7 +3007,27 @@ var MeetNotePlugin = class extends import_obsidian4.Plugin {
     if (!this.settings.onboardingDone) {
       this.showOnboarding();
     }
+    this.app.workspace.onLayoutReady(() => {
+      this.registerRibbonIcon();
+      if (this.app.workspace.getLeavesOfType(SIDE_PANEL_VIEW_TYPE).length === 0) {
+        this.activateSidePanel();
+      }
+    });
     console.log("MeetNote plugin loaded");
+  }
+  registerRibbonIcon() {
+    this.ribbonIconEl?.remove();
+    this.ribbonIconEl = this.addRibbonIcon(
+      "mic",
+      "MeetNote",
+      () => {
+        if (this.isRecording) {
+          this.stopRecording();
+        } else {
+          this.startRecording();
+        }
+      }
+    );
   }
   async onunload() {
     if (this.isRecording) {
@@ -2322,53 +3039,150 @@ var MeetNotePlugin = class extends import_obsidian4.Plugin {
     }
     this.backendClient.disconnect();
     this.statusBar.destroy();
+    this.ribbonIconEl?.remove();
+    this.ribbonIconEl = null;
     this.app.workspace.detachLeavesOfType(SIDE_PANEL_VIEW_TYPE);
     console.log("MeetNote plugin unloaded");
   }
+  /** Start continue recording from an existing pending recording */
+  async startContinueRecording(wavPath, docPath) {
+    this.continueFromWavPath = wavPath;
+    this.continueFromDocPath = docPath;
+    await this.startRecording();
+  }
+  async createMeetingDocument() {
+    const now = /* @__PURE__ */ new Date();
+    const yyyy = now.getFullYear();
+    const mm = String(now.getMonth() + 1).padStart(2, "0");
+    const dd = String(now.getDate()).padStart(2, "0");
+    const hh = String(now.getHours()).padStart(2, "0");
+    const mi = String(now.getMinutes()).padStart(2, "0");
+    const ss = String(now.getSeconds()).padStart(2, "0");
+    const folder = this.settings.meetingFolder || "meetings";
+    const fileName = `\uD68C\uC758_${yyyy}-${mm}-${dd}_${hh}${mi}${ss}.md`;
+    const filePath = `${folder}/${fileName}`;
+    const folderObj = this.app.vault.getAbstractFileByPath(folder);
+    if (!folderObj) {
+      await this.app.vault.createFolder(folder);
+    }
+    const frontmatter = `---
+type: meeting
+tags:
+  - \uD68C\uC758
+date: ${yyyy}-${mm}-${dd}
+participants: []
+---
+
+`;
+    const file = await this.app.vault.create(filePath, frontmatter);
+    return file;
+  }
   async startRecording() {
     if (this.isRecording) {
-      new import_obsidian4.Notice("\uC774\uBBF8 \uB179\uC74C \uC911\uC785\uB2C8\uB2E4.");
+      new import_obsidian6.Notice("\uC774\uBBF8 \uB179\uC74C \uC911\uC785\uB2C8\uB2E4.");
       return;
     }
     if (!this.backendClient.connected) {
-      new import_obsidian4.Notice("\uBC31\uC5D4\uB4DC \uC11C\uBC84\uC5D0 \uC5F0\uACB0\uB418\uC5B4 \uC788\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.");
+      new import_obsidian6.Notice("\uBC31\uC5D4\uB4DC \uC11C\uBC84\uC5D0 \uC5F0\uACB0\uB418\uC5B4 \uC788\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.");
       return;
     }
     if (!this.settings.emailFromAddress) {
-      new import_obsidian4.Notice("MeetNote \uC124\uC815\uC5D0\uC11C \uBC1C\uC2E0\uC790 \uC774\uBA54\uC77C\uC744 \uC785\uB825\uD574\uC8FC\uC138\uC694.");
+      new import_obsidian6.Notice("MeetNote \uC124\uC815\uC5D0\uC11C \uBC1C\uC2E0\uC790 \uC774\uBA54\uC77C\uC744 \uC785\uB825\uD574\uC8FC\uC138\uC694.");
       return;
     }
-    const activeFile = this.app.workspace.getActiveFile();
-    if (!activeFile || activeFile.extension !== "md") {
-      new import_obsidian4.Notice("\uD68C\uC758\uB85D\uC744 \uC791\uC131\uD560 \uB9C8\uD06C\uB2E4\uC6B4 \uBB38\uC11C\uB97C \uBA3C\uC800 \uC5F4\uC5B4\uC8FC\uC138\uC694.");
-      return;
+    let targetFile;
+    if (this.continueFromDocPath) {
+      const existing = this.app.vault.getAbstractFileByPath(this.continueFromDocPath);
+      if (!existing || !(existing instanceof import_obsidian6.TFile)) {
+        new import_obsidian6.Notice("\uC774\uC5B4 \uB179\uC74C\uD560 \uBB38\uC11C\uB97C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
+        this.continueFromWavPath = "";
+        this.continueFromDocPath = "";
+        return;
+      }
+      targetFile = existing;
+    } else {
+      targetFile = await this.createMeetingDocument();
     }
+    await this.app.workspace.getLeaf().openFile(targetFile);
     this.isRecording = true;
-    this.recordingStartTime = /* @__PURE__ */ new Date();
+    this.recordingStartTime = Date.now();
+    this.recordingElapsedMs = 0;
+    this.recordingSegmentStart = Date.now();
     this.updateRibbonIcon();
-    await this.writer.init(activeFile, this.recordingStartTime);
+    await this.writer.init(targetFile, new Date(this.recordingStartTime));
     this.statusBar.startRecording();
-    this.backendClient.sendStart({
-      document_name: activeFile.basename,
-      document_path: activeFile.path,
-      user_id: this.settings.emailFromAddress || require("os").userInfo().username
-    });
+    const startConfig = {
+      document_name: targetFile.basename,
+      document_path: targetFile.path,
+      user_id: this.settings.emailFromAddress
+    };
+    if (this.continueFromWavPath) {
+      startConfig.continue_from = this.continueFromWavPath;
+    }
+    this.backendClient.sendStart(startConfig);
+    this.continueFromWavPath = "";
+    this.continueFromDocPath = "";
     this.audioCapture = new AudioCapture({
       onChunk: (pcmData) => {
         this.backendClient.sendAudioChunk(pcmData);
       },
       onError: (message) => {
-        new import_obsidian4.Notice(`\uC624\uB514\uC624 \uCEA1\uCC98 \uC624\uB958: ${message}`);
+        new import_obsidian6.Notice(`\uC624\uB514\uC624 \uCEA1\uCC98 \uC624\uB958: ${message}`);
         console.error("[MeetNote] Audio capture error:", message);
+      },
+      onTrackEnded: () => {
+        console.warn("[MeetNote] onTrackEnded \u2014 re-checking after grace period");
+        setTimeout(() => {
+          if (!this.isRecording) return;
+          if (this.audioCapture?.isTrackAlive()) {
+            console.log("[MeetNote] Track recovered after spurious onended");
+            return;
+          }
+          new import_obsidian6.Notice(
+            "\u26A0 \uB9C8\uC774\uD06C \uC785\uB825\uC774 \uC911\uB2E8\uB418\uC5C8\uC2B5\uB2C8\uB2E4 (\uC7A5\uCE58 \uBD84\uB9AC/\uAD8C\uD55C \uD574\uC81C).\n\uB179\uC74C\uC744 \uC790\uB3D9\uC73C\uB85C \uC815\uC9C0\uD569\uB2C8\uB2E4. \uC2DC\uC2A4\uD15C \uC124\uC815\uC5D0\uC11C \uB9C8\uC774\uD06C \uAD8C\uD55C\uC744 \uD655\uC778\uD558\uC138\uC694.",
+            2e4
+          );
+          console.error("[MeetNote] Microphone track ended \u2014 auto-stopping recording");
+          if (this.isRecording) this.stopRecording();
+        }, 1500);
+      },
+      onTrackMuted: () => {
+        new import_obsidian6.Notice(
+          "\u26A0 \uB9C8\uC774\uD06C\uAC00 \uC77C\uC2DC \uC74C\uC18C\uAC70\uB418\uC5C8\uC2B5\uB2C8\uB2E4. \uC785\uB825\uC774 \uBCF5\uADC0\uD560 \uB54C\uAE4C\uC9C0 \uB179\uC74C \uB0B4\uC6A9\uC774 \uBE44\uC5B4\uC788\uC2B5\uB2C8\uB2E4.",
+          1e4
+        );
+        console.warn("[MeetNote] Microphone muted");
+      },
+      onTrackUnmuted: () => {
+        new import_obsidian6.Notice("\uB9C8\uC774\uD06C \uC785\uB825\uC774 \uBCF5\uADC0\uD588\uC2B5\uB2C8\uB2E4.");
+      },
+      onSilence: (consecutive) => {
+        const elapsedMs = this.getRecordedElapsedMs();
+        if (elapsedMs < 35e3) {
+          new import_obsidian6.Notice(
+            "\u26A0 \uB179\uC74C\uC774 \uC2DC\uC791\uB410\uC9C0\uB9CC \uB9C8\uC774\uD06C \uC785\uB825\uC774 \uAC10\uC9C0\uB418\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4 (30\uCD08\uAC04 \uBB34\uC74C).\n\uB179\uC74C\uC744 \uC790\uB3D9\uC73C\uB85C \uC815\uC9C0\uD569\uB2C8\uB2E4. \uB9C8\uC774\uD06C \uC7A5\uCE58\uC640 \uAD8C\uD55C\uC744 \uD655\uC778\uD558\uC138\uC694.",
+            2e4
+          );
+          console.error("[MeetNote] Silent from start \u2014 auto-stopping recording");
+          if (this.isRecording) this.stopRecording();
+          return;
+        }
+        const seconds = consecutive * 5;
+        new import_obsidian6.Notice(
+          `\u26A0 \uB9C8\uC774\uD06C \uC785\uB825\uC774 ${seconds}\uCD08\uC9F8 \uAC10\uC9C0\uB418\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.
+\uB9C8\uC774\uD06C \uC5F0\uACB0\uC744 \uD655\uC778\uD558\uC138\uC694. (\uACC4\uC18D \uBB34\uC74C\uC774\uBA74 \uB179\uC74C\uC740 \uBB34\uC74C WAV\uB85C \uC800\uC7A5\uB429\uB2C8\uB2E4)`,
+          15e3
+        );
+        console.warn(`[MeetNote] Silent for ${seconds}s (${consecutive} consecutive chunks)`);
       }
     });
     const deviceId = this.settings.audioDevice || void 0;
     await this.audioCapture.start(deviceId);
-    new import_obsidian4.Notice("\uB179\uC74C\uC744 \uC2DC\uC791\uD569\uB2C8\uB2E4.");
+    new import_obsidian6.Notice("\uB179\uC74C\uC744 \uC2DC\uC791\uD569\uB2C8\uB2E4.");
   }
   async stopRecording() {
     if (!this.isRecording) {
-      new import_obsidian4.Notice("\uD604\uC7AC \uB179\uC74C \uC911\uC774 \uC544\uB2D9\uB2C8\uB2E4.");
+      new import_obsidian6.Notice("\uD604\uC7AC \uB179\uC74C \uC911\uC774 \uC544\uB2D9\uB2C8\uB2E4.");
       return;
     }
     if (this.audioCapture) {
@@ -2378,6 +3192,7 @@ var MeetNotePlugin = class extends import_obsidian4.Plugin {
     this.backendClient.sendStop();
     this.statusBar.stopRecording();
     this.isRecording = false;
+    this.isPaused = false;
     this.updateRibbonIcon();
     if (this.writer.currentFile) {
       try {
@@ -2394,8 +3209,10 @@ var MeetNotePlugin = class extends import_obsidian4.Plugin {
     }
     this.writer.reset();
     this.recordingStartTime = null;
+    this.recordingElapsedMs = 0;
+    this.recordingSegmentStart = null;
     this.statusBar.setIdle();
-    new import_obsidian4.Notice("\uB179\uC74C \uC800\uC7A5 \uC644\uB8CC. \uC0AC\uC774\uB4DC \uD328\uB110\uC5D0\uC11C \uD6C4\uCC98\uB9AC\uB97C \uC2DC\uC791\uD558\uC138\uC694.");
+    new import_obsidian6.Notice("\uB179\uC74C \uC800\uC7A5 \uC644\uB8CC. \uC0AC\uC774\uB4DC \uD328\uB110\uC5D0\uC11C \uD6C4\uCC98\uB9AC\uB97C \uC2DC\uC791\uD558\uC138\uC694.");
     let retries = 0;
     const pollPending = setInterval(async () => {
       retries++;
@@ -2405,19 +3222,54 @@ var MeetNotePlugin = class extends import_obsidian4.Plugin {
       }
       try {
         const baseUrl = this.getHttpBaseUrl();
-        const resp = await fetch(`${baseUrl}/recordings/pending`);
+        const resp = await this.authFetch(`${baseUrl}/recordings/pending`);
         const data = await resp.json();
         if (data.recordings && data.recordings.length > 0) {
           clearInterval(pollPending);
           const leaves = this.app.workspace.getLeavesOfType(SIDE_PANEL_VIEW_TYPE);
           if (leaves.length > 0) {
             const panel = leaves[0].view;
-            panel.render();
+            if (panel && typeof panel.render === "function") panel.render();
           }
         }
       } catch {
       }
     }, 1e3);
+  }
+  pauseRecording() {
+    if (!this.isRecording || this.isPaused) return;
+    if (this.recordingSegmentStart !== null) {
+      this.recordingElapsedMs += Date.now() - this.recordingSegmentStart;
+      this.recordingSegmentStart = null;
+    }
+    this.isPaused = true;
+    if (this.audioCapture) {
+      this.audioCapture.pause();
+    }
+    this.backendClient.sendPause();
+    this.statusBar.setPaused();
+    this.updateRibbonIcon();
+    new import_obsidian6.Notice("\uB179\uC74C\uC774 \uC77C\uC2DC\uC911\uC9C0\uB418\uC5C8\uC2B5\uB2C8\uB2E4.");
+    const leaves = this.app.workspace.getLeavesOfType(SIDE_PANEL_VIEW_TYPE);
+    for (const leaf of leaves) {
+      leaf.view.render();
+    }
+  }
+  resumeRecording() {
+    if (!this.isRecording || !this.isPaused) return;
+    this.recordingSegmentStart = Date.now();
+    this.isPaused = false;
+    if (this.audioCapture) {
+      this.audioCapture.resume();
+    }
+    this.backendClient.sendResume();
+    this.statusBar.resumeRecording();
+    this.updateRibbonIcon();
+    new import_obsidian6.Notice("\uB179\uC74C\uC774 \uC7AC\uAC1C\uB418\uC5C8\uC2B5\uB2C8\uB2E4.");
+    const leaves = this.app.workspace.getLeavesOfType(SIDE_PANEL_VIEW_TYPE);
+    for (const leaf of leaves) {
+      leaf.view.render();
+    }
   }
   async activateSidePanel() {
     const existing = this.app.workspace.getLeavesOfType(SIDE_PANEL_VIEW_TYPE);
@@ -2435,10 +3287,10 @@ var MeetNotePlugin = class extends import_obsidian4.Plugin {
     if (!this.ribbonIconEl) return;
     if (this.isRecording) {
       this.ribbonIconEl.ariaLabel = "\uB179\uC74C \uC911\uC9C0";
-      (0, import_obsidian4.setIcon)(this.ribbonIconEl, "square");
+      (0, import_obsidian6.setIcon)(this.ribbonIconEl, "square");
     } else {
       this.ribbonIconEl.ariaLabel = "MeetNote";
-      (0, import_obsidian4.setIcon)(this.ribbonIconEl, "mic");
+      (0, import_obsidian6.setIcon)(this.ribbonIconEl, "mic");
     }
   }
   /**
@@ -2495,7 +3347,7 @@ var MeetNotePlugin = class extends import_obsidian4.Plugin {
       });
     }
     if (meetings.length === 0) {
-      new import_obsidian4.Notice("\uBD84\uC11D\uD560 \uD68C\uC758\uB85D\uC774 \uC5C6\uC2B5\uB2C8\uB2E4.");
+      new import_obsidian6.Notice("\uBD84\uC11D\uD560 \uD68C\uC758\uB85D\uC774 \uC5C6\uC2B5\uB2C8\uB2E4.");
       return;
     }
     meetings.sort((a, b) => a.date.localeCompare(b.date));
@@ -2593,16 +3445,16 @@ var MeetNotePlugin = class extends import_obsidian4.Plugin {
     const dashboardContent = lines.join("\n");
     const dashboardPath = "MeetNote Dashboard.md";
     const existingFile = this.app.vault.getAbstractFileByPath(dashboardPath);
-    if (existingFile instanceof import_obsidian4.TFile) {
+    if (existingFile instanceof import_obsidian6.TFile) {
       await this.app.vault.modify(existingFile, dashboardContent);
     } else {
       await this.app.vault.create(dashboardPath, dashboardContent);
     }
     const dashFile = this.app.vault.getAbstractFileByPath(dashboardPath);
-    if (dashFile instanceof import_obsidian4.TFile) {
+    if (dashFile instanceof import_obsidian6.TFile) {
       await this.app.workspace.getLeaf().openFile(dashFile);
     }
-    new import_obsidian4.Notice(`\uD68C\uC758 \uB300\uC2DC\uBCF4\uB4DC\uAC00 \uC0DD\uC131\uB418\uC5C8\uC2B5\uB2C8\uB2E4. (${totalMeetings}\uAC1C \uD68C\uC758 \uBD84\uC11D)`);
+    new import_obsidian6.Notice(`\uD68C\uC758 \uB300\uC2DC\uBCF4\uB4DC\uAC00 \uC0DD\uC131\uB418\uC5C8\uC2B5\uB2C8\uB2E4. (${totalMeetings}\uAC1C \uD68C\uC758 \uBD84\uC11D)`);
   }
   async searchMeetings() {
     const mdFiles = this.app.vault.getMarkdownFiles();
@@ -2614,27 +3466,27 @@ var MeetNotePlugin = class extends import_obsidian4.Plugin {
       }
     }
     if (Object.keys(meetings).length === 0) {
-      new import_obsidian4.Notice("\uAC80\uC0C9\uD560 \uD68C\uC758\uB85D\uC774 \uC5C6\uC2B5\uB2C8\uB2E4.");
+      new import_obsidian6.Notice("\uAC80\uC0C9\uD560 \uD68C\uC758\uB85D\uC774 \uC5C6\uC2B5\uB2C8\uB2E4.");
       return;
     }
     try {
       const baseUrl = this.getHttpBaseUrl();
-      await (0, import_obsidian4.requestUrl)({
+      await (0, import_obsidian6.requestUrl)({
         url: `${baseUrl}/search/index`,
         method: "POST",
         contentType: "application/json",
         body: JSON.stringify({ meetings })
       });
     } catch {
-      new import_obsidian4.Notice("\uBC31\uC5D4\uB4DC \uC11C\uBC84\uC5D0 \uC5F0\uACB0\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
+      new import_obsidian6.Notice("\uBC31\uC5D4\uB4DC \uC11C\uBC84\uC5D0 \uC5F0\uACB0\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
       return;
     }
     const question = await this.promptUser("\uACFC\uAC70 \uD68C\uC758 \uAC80\uC0C9", "\uC9C8\uBB38\uC744 \uC785\uB825\uD558\uC138\uC694 (\uC608: \uC9C0\uB09C \uB2EC API \uC131\uB2A5 \uC774\uC288 \uAD00\uB828 \uB17C\uC758)");
     if (!question) return;
-    new import_obsidian4.Notice("\uAC80\uC0C9 \uC911...");
+    new import_obsidian6.Notice("\uAC80\uC0C9 \uC911...");
     try {
       const baseUrl = this.getHttpBaseUrl();
-      const resp = await (0, import_obsidian4.requestUrl)({
+      const resp = await (0, import_obsidian6.requestUrl)({
         url: `${baseUrl}/search/query`,
         method: "POST",
         contentType: "application/json",
@@ -2661,12 +3513,12 @@ var MeetNotePlugin = class extends import_obsidian4.Plugin {
             return content + "\n\n" + answerContent;
           });
         }
-        new import_obsidian4.Notice("\uAC80\uC0C9 \uACB0\uACFC\uAC00 \uBB38\uC11C\uC5D0 \uCD94\uAC00\uB418\uC5C8\uC2B5\uB2C8\uB2E4.");
+        new import_obsidian6.Notice("\uAC80\uC0C9 \uACB0\uACFC\uAC00 \uBB38\uC11C\uC5D0 \uCD94\uAC00\uB418\uC5C8\uC2B5\uB2C8\uB2E4.");
       } else {
-        new import_obsidian4.Notice(result.error || "\uAC80\uC0C9 \uACB0\uACFC\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4.");
+        new import_obsidian6.Notice(result.error || "\uAC80\uC0C9 \uACB0\uACFC\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4.");
       }
     } catch (err) {
-      new import_obsidian4.Notice("\uAC80\uC0C9 \uC2E4\uD328: \uBC31\uC5D4\uB4DC \uC11C\uBC84 \uC624\uB958");
+      new import_obsidian6.Notice("\uAC80\uC0C9 \uC2E4\uD328: \uBC31\uC5D4\uB4DC \uC11C\uBC84 \uC624\uB958");
     }
   }
   promptUser(title, placeholder) {
@@ -2718,7 +3570,7 @@ var MeetNotePlugin = class extends import_obsidian4.Plugin {
         if (!fmMatch) continue;
         const dateMatch = fmMatch[1].match(/^date:\s*(.+)$/m);
         if (dateMatch) {
-          const sameFolder = activeFolder && file.parent?.path === activeFolder;
+          const sameFolder = !!(activeFolder && file.parent?.path === activeFolder);
           meetingFiles.push({ file, date: dateMatch[1].trim(), sameFolder });
         }
       }
@@ -2758,14 +3610,14 @@ var MeetNotePlugin = class extends import_obsidian4.Plugin {
     try {
       const baseUrl = this.getHttpBaseUrl();
       const userId = encodeURIComponent(this.settings.emailFromAddress || "");
-      const resp = await fetch(`${baseUrl}/recordings/all?user_id=${userId}`);
+      const resp = await this.authFetch(`${baseUrl}/recordings/all?user_id=${userId}`);
       const data = await resp.json();
       const processed = (data.recordings || []).filter((r) => r.processed);
       for (const rec of processed) {
         const filename = rec.filename;
         const docPath = rec.document_path;
         if (!docPath) continue;
-        const resultsResp = await fetch(`${baseUrl}/recordings/results/${filename}`);
+        const resultsResp = await this.authFetch(`${baseUrl}/recordings/results/${filename}`);
         const results = await resultsResp.json();
         if (!results.ok || !results.segments_data) continue;
         const file = this.app.vault.getAbstractFileByPath(docPath);
@@ -2773,7 +3625,7 @@ var MeetNotePlugin = class extends import_obsidian4.Plugin {
         const content = await this.app.vault.cachedRead(file);
         if (content.includes("## \uB179\uCDE8\uB85D") && !content.includes("(\uC694\uC57D \uC0DD\uC131 \uC911...)")) continue;
         console.log(`[MeetNote] Picking up offline results for: ${docPath}`);
-        new import_obsidian4.Notice(`\uC624\uD504\uB77C\uC778 \uCC98\uB9AC \uACB0\uACFC\uB97C \uBC18\uC601\uD569\uB2C8\uB2E4: ${rec.document_name}`);
+        new import_obsidian6.Notice(`\uC624\uD504\uB77C\uC778 \uCC98\uB9AC \uACB0\uACFC\uB97C \uBC18\uC601\uD569\uB2C8\uB2E4: ${rec.document_name}`);
         const leaves = this.app.workspace.getLeavesOfType(SIDE_PANEL_VIEW_TYPE);
         if (leaves.length > 0) {
           const panel = leaves[0].view;
@@ -2783,41 +3635,37 @@ var MeetNotePlugin = class extends import_obsidian4.Plugin {
             results.speaking_stats || []
           );
           try {
-            const { summarize: summarize2 } = await Promise.resolve().then(() => (init_summarizer(), summarizer_exports));
-            const summaryResult = await summarize2(results.segments_data);
-            if (summaryResult.success && summaryResult.summary) {
-              await this.app.vault.process(file, (c) => {
-                const summaryMatch = summaryResult.summary.match(/### 요약\n([\s\S]*?)(?=\n### |$)/);
-                const decisionsMatch = summaryResult.summary.match(/### 주요 결정사항\n([\s\S]*?)(?=\n### |$)/);
-                const actionsMatch = summaryResult.summary.match(/### 액션아이템\n([\s\S]*?)(?=\n### |$)/);
-                const tagsMatch = summaryResult.summary.match(/### 태그\n([\s\S]*?)(?=\n### |\n---|$)/);
-                let u = c;
-                if (summaryMatch) u = u.replace(/### 요약\n\n\(요약 생성 중\.\.\.\)/, `### \uC694\uC57D
-${summaryMatch[1].trimEnd()}`);
-                if (decisionsMatch) u = u.replace(/### 주요 결정사항\n\n\(요약 생성 중\.\.\.\)/, `### \uC8FC\uC694 \uACB0\uC815\uC0AC\uD56D
-${decisionsMatch[1].trimEnd()}`);
-                if (actionsMatch) u = u.replace(/### 액션아이템\n\n\(요약 생성 중\.\.\.\)/, `### \uC561\uC158\uC544\uC774\uD15C
-${actionsMatch[1].trimEnd()}`);
-                if (tagsMatch) u = u.replace(/### 태그\n\n\(요약 생성 중\.\.\.\)/, `### \uD0DC\uADF8
-${tagsMatch[1].trimEnd()}`);
-                if (u === c) u = u.replace(/\(요약 생성 중\.\.\.\)/g, "(\uC5C6\uC74C)");
-                return u;
-              });
-            } else {
-              await this.app.vault.process(
-                file,
-                (c) => c.replace(/\(요약 생성 중\.\.\.\)/g, "(\uC5C6\uC74C)")
-              );
-            }
+            const summaryResult = await summarize(results.segments_data);
+            await applySummaryToVault(this.app, file, summaryResult);
           } catch (err) {
             console.error("[MeetNote] Offline summary failed:", err);
+            await applySummaryToVault(this.app, file, {
+              success: false,
+              summary: "",
+              engine: "claude"
+            });
           }
-          await fetch(`${baseUrl}/recordings/results/${filename}/written`, { method: "POST" });
-          new import_obsidian4.Notice(`\uC624\uD504\uB77C\uC778 \uCC98\uB9AC \uACB0\uACFC \uBC18\uC601 \uC644\uB8CC: ${rec.document_name}`);
+          await this.authFetch(`${baseUrl}/recordings/results/${filename}/written`, { method: "POST" });
+          new import_obsidian6.Notice(`\uC624\uD504\uB77C\uC778 \uCC98\uB9AC \uACB0\uACFC \uBC18\uC601 \uC644\uB8CC: ${rec.document_name}`);
+          try {
+            panel.render();
+          } catch {
+          }
         }
       }
     } catch (err) {
       console.debug("[MeetNote] Pending results check failed:", err);
+    }
+  }
+  /** Force-render all open MeetNote side panels (e.g. after settings change). */
+  refreshSidePanels() {
+    const leaves = this.app.workspace.getLeavesOfType(SIDE_PANEL_VIEW_TYPE);
+    for (const leaf of leaves) {
+      try {
+        leaf.view.render();
+      } catch (err) {
+        console.warn("[MeetNote] refreshSidePanels failed:", err);
+      }
     }
   }
   async loadSettings() {
@@ -2834,8 +3682,39 @@ ${tagsMatch[1].trimEnd()}`);
     const modal = new OnboardingModal(this.app, this);
     modal.open();
   }
+  /** Authenticated fetch — automatically attaches SSO token */
+  async authFetch(url, options = {}) {
+    const headers = new Headers(options.headers || {});
+    const token = this.settings.ssoToken;
+    if (token) headers.set("Authorization", `Bearer ${token}`);
+    return fetch(url, { ...options, headers });
+  }
+  /** Reconnect backend with current SSO token + refresh side panel */
+  reconnectBackend() {
+    this.backendClient.disconnect();
+    this.backendClient.setSSOToken(this.settings.ssoToken || "");
+    this.backendClient.connect();
+    const leaves = this.app.workspace.getLeavesOfType(SIDE_PANEL_VIEW_TYPE);
+    for (const leaf of leaves) {
+      const view = leaf.view;
+      if (view && typeof view.render === "function") {
+        view.render();
+      }
+    }
+  }
+  /** Check if SSO is enabled on the server and trigger login if needed */
+  async checkSSOAndConnect() {
+    const ssoEnabled = await this.ssoAuth.isSSOEnabled();
+    if (ssoEnabled && !this.settings.ssoToken) {
+      return;
+    }
+    if (this.settings.ssoToken) {
+      this.backendClient.setSSOToken(this.settings.ssoToken);
+    }
+    this.backendClient.connect();
+  }
 };
-var OnboardingModal = class extends import_obsidian4.Modal {
+var OnboardingModal = class extends import_obsidian6.Modal {
   constructor(app, plugin) {
     super(app);
     this.plugin = plugin;
@@ -2912,7 +3791,7 @@ var OnboardingModal = class extends import_obsidian4.Modal {
       this.plugin.settings.participantSuggestPath = participantInput.value.trim();
       this.plugin.settings.onboardingDone = true;
       await this.plugin.saveSettings();
-      new import_obsidian4.Notice("\uC124\uC815\uC774 \uC800\uC7A5\uB418\uC5C8\uC2B5\uB2C8\uB2E4.");
+      new import_obsidian6.Notice("\uC124\uC815\uC774 \uC800\uC7A5\uB418\uC5C8\uC2B5\uB2C8\uB2E4.");
       this.close();
       this.app.commands.executeCommandById("meetnote:open-side-panel");
     });

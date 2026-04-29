@@ -25,7 +25,7 @@ def _load_dotenv() -> None:
             continue
         if "=" in line:
             key, val = line.split("=", 1)
-            os.environ.setdefault(key.strip(), val.strip())
+            os.environ.setdefault(key.strip(), val.strip().strip('"').strip("'"))
 
     # HuggingFace Hub library reads HF_TOKEN, not HUGGINGFACE_TOKEN
     hf_token = os.environ.get("HUGGINGFACE_TOKEN", "")
@@ -46,7 +46,7 @@ class WhisperConfig:
     language: str = "ko"
     device: str = "auto"
     compute_type: str = "int8"
-    initial_prompt: str = "회의, 프로젝트, 스프린트, API, 배포, 리뷰, QA, 일정, 담당자"
+    initial_prompt: str = "회의, 프로젝트, 스프린트, 배포, 일정, 담당자"
 
 
 @dataclass(frozen=True)
@@ -140,7 +140,7 @@ def load_config() -> AppConfig:
             compute_type=os.environ.get("WHISPER_COMPUTE_TYPE", "int8"),
             initial_prompt=os.environ.get(
                 "WHISPER_INITIAL_PROMPT",
-                "회의, 프로젝트, 스프린트, API, 배포, 리뷰, QA, 일정, 담당자",
+                "회의, 프로젝트, 스프린트, 배포, 일정, 담당자",
             ),
         ),
         diarization=DiarizationConfig(
