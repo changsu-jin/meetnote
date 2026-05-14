@@ -2671,18 +2671,36 @@ var POLL_INTERVAL_MS = 1e3;
 var POLL_TIMEOUT_MS = 12e4;
 var SSOAuth = class {
   constructor(plugin) {
+    // 서버 SSO 활성 여부는 런타임 동안 변하지 않으므로 한 번만 fetch 후 캐싱.
+    // (사이드 패널이 매 render마다 호출하던 패턴이 누적 race를 만들어 ADR-007 도입.)
+    // 서버 재시작/모드 전환 시에는 invalidateSSOCache()로 명시 무효화.
+    this.ssoEnabledCache = null;
+    this.ssoEnabledInflight = null;
     this.plugin = plugin;
   }
-  /** Check if the server has SSO enabled */
+  /** Check if the server has SSO enabled. Result cached after first successful response. */
   async isSSOEnabled() {
-    try {
-      const baseUrl = this.getHttpBaseUrl();
-      const resp = await fetch(`${baseUrl}/auth/login-url`);
-      if (resp.status === 501) return false;
-      return resp.ok;
-    } catch {
-      return false;
-    }
+    if (this.ssoEnabledCache !== null) return this.ssoEnabledCache;
+    if (this.ssoEnabledInflight) return this.ssoEnabledInflight;
+    this.ssoEnabledInflight = (async () => {
+      try {
+        const baseUrl = this.getHttpBaseUrl();
+        const resp = await fetch(`${baseUrl}/auth/login-url`);
+        const enabled = resp.status === 501 ? false : resp.ok;
+        this.ssoEnabledCache = enabled;
+        return enabled;
+      } catch {
+        return false;
+      } finally {
+        this.ssoEnabledInflight = null;
+      }
+    })();
+    return this.ssoEnabledInflight;
+  }
+  /** Invalidate cached SSO status (e.g., after server restart or env change) */
+  invalidateSSOCache() {
+    this.ssoEnabledCache = null;
+    this.ssoEnabledInflight = null;
   }
   /** Get the current stored token */
   getToken() {
