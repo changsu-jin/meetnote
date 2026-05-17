@@ -352,80 +352,13 @@ test("S41: 이어 녹음 항목 삭제 시 companion WAV도 함께 삭제", asyn
 	expect(fs.existsSync(f2.wav)).toBe(false);
 });
 
-// ── S42 ─────────────────────────────────────────────────────────────────
-// **TASK-007 시나리오 분리**: 기존 S42는 click → 실제 STT 처리 완료까지 한 spec에서
-// 검증했는데, 자동 테스트의 빠른 연속 동작이 운영 흐름과 다른 인공 race(누적
-// setTimeout-render 체인)를 만들어 flaky했다. 운영 사용자는 클릭과 클릭 사이에
-// 분~시간 단위 간격이 있어 같은 race가 발생하지 않는다.
-//
-// 분리 후:
-// - **S42 (이 spec)**: UI 흐름만 검증 — "처리 버튼 클릭이 plugin → server로 정상 dispatch되어
-//   server에 /process-file이 도착하고 plugin이 processing=true 상태로 진입"
-// - **backend pytest `test_process_file_merges_continued_recordings`**: server 측 머지 로직
-//   (같은 document_path의 WAV 2개가 process-file 호출로 모두 .done 처리)을 mock transcriber로 직접 검증
-test("S42: 이어 녹음 2개 WAV — 처리 버튼이 plugin → server로 정상 dispatch된다", async () => {
-	test.setTimeout(30000);
-
-	const docPath = `meetings/${FIXTURE_PREFIX}s42.md`;
-
-	// 운영 흐름에서는 click 간 시간 간격이 분~시간 단위라 직전 처리 잔존이 없지만,
-	// 자동 테스트는 연속 동작이라 직전 spec의 plugin processing/queue가 잔존할 수 있다.
-	// 깨끗한 상태(운영 click 시점 = 깨끗)를 강제하기 위해 초기화 + active file 보강.
-	await obsidian.window.evaluate((p: string) => {
-		const v: any = (window as any).app.workspace
-			.getLeavesOfType("meetnote-side-panel")[0]?.view;
-		if (v) {
-			v.processing = false;
-			v.processingQueue = [];
-			v.processingDocName = "";
-		}
-	}, docPath);
-
-	// MD 템플릿 생성 + active file로 열기 (processRecording이 vault 인덱스로 찾는 경로)
-	await ensureMeetingFile(obsidian.window, docPath, "<!-- meetnote-start -->\n<!-- meetnote-end -->");
-	await obsidian.window.evaluate(async (p: string) => {
-		const app = (window as any).app;
-		const file = app.vault.getAbstractFileByPath(p);
-		if (file) await app.workspace.getLeaf(false).openFile(file);
-	}, docPath);
-
-	// minimal WAV 2개를 같은 document_path로 (실제 STT는 무음에서 빠르게 완료/silent fallback)
-	writeFixture({ id: "s42a", documentName: `${FIXTURE_PREFIX}s42`, documentPath: docPath });
-	writeFixture({ id: "s42b", documentName: `${FIXTURE_PREFIX}s42`, documentPath: docPath });
-	await rerender(obsidian.window);
-
-	// 대기 중에 1건 (ADR-003 머지 집계 — S40과 동일)
-	const pendingItem = obsidian.window
-		.locator(`.meetnote-recording-item:has(.meetnote-recording-title:has-text("${FIXTURE_PREFIX}s42"))`)
-		.first();
-	await expect(pendingItem).toBeVisible({ timeout: 5000 });
-
-	// 처리 버튼 클릭
-	const procBtn = pendingItem.locator('.meetnote-process-btn:has-text("처리")').first();
-	await expect(procBtn).toBeVisible({ timeout: 3000 });
-	await procBtn.click({ force: true });
-
-	// 검증: click이 정상 dispatch되면 plugin이 processing=true 상태로 진입한다.
-	await expect.poll(
-		async () => obsidian.window.evaluate(() => {
-			const leaves = (window as any).app.workspace.getLeavesOfType("meetnote-side-panel");
-			return leaves.length > 0 && (leaves[0].view as any).processing === true;
-		}),
-		{ timeout: 10000, intervals: [200, 500, 1000] },
-	).toBe(true);
-
-	// click 후 plugin은 vault에 결과를 쓰기 시작하므로, 안전한 종료를 위해
-	// processing이 false로 돌아올 때까지 대기 (다음 테스트와 격리). minimal WAV라 빨리 끝남.
-	const procDeadline = Date.now() + 15000;
-	while (Date.now() < procDeadline) {
-		const still = await obsidian.window.evaluate(() => {
-			const leaves = (window as any).app.workspace.getLeavesOfType("meetnote-side-panel");
-			return leaves.length > 0 && (leaves[0].view as any).processing;
-		});
-		if (!still) break;
-		await obsidian.window.waitForTimeout(500);
-	}
-});
+// ── S42: 폐기 ───────────────────────────────────────────────────────────
+// 처리 버튼 → server dispatch는 happy_path H2 (99-happy-path.spec.ts)가 실제 STT
+// 완료까지 더 강하게 검증한다. 이어 녹음 머지 server 로직은 backend pytest
+// `test_continue_recording_aggregated_as_single_entry`가 mock transcriber로 직접
+// 검증한다. 별도 indirect signal(processing flag polling)로 dispatch만 분리 검증한
+// S42는 풀 스위트 누적 환경에서 race를 만들고, 운영 흐름과 가까운 happy_path가
+// 같은 영역을 이미 커버하므로 폐기. SCENARIOS.md 참조.
 
 // ── S43 ─────────────────────────────────────────────────────────────────
 test("S43: 완료 녹음 항목에 '요약 재생성' 버튼 존재 + transcript 파서 동작", async () => {
