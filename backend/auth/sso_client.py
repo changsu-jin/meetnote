@@ -28,6 +28,14 @@ class SessionInfo:
     denial_reason: str = ""
 
 
+# 테스트 모드 — host가 이 값일 때 gRPC 호출 없이 항상 valid 응답.
+# helpers/obsidian.ts의 TEST_SSO_TOKEN과 짝.
+# 운영 환경에서는 실제 PurpleAuth host(예: 172.18.172.55)만 사용 — 충돌 가능성 0.
+MOCK_HOST = "mock"
+MOCK_TOKEN = "test-mock-sso-token-fixed"
+MOCK_USER_ID = "cs.jin@purple.io"
+
+
 class SSOClient:
     """gRPC client for the SSO SessionService."""
 
@@ -44,6 +52,13 @@ class SSOClient:
         self._client_id = client_id
         self._client_secret = client_secret
         self._redirect_uri = redirect_uri
+        self._mock = host == MOCK_HOST
+
+        if self._mock:
+            self._channel = None
+            self._stub = None
+            logger.info("SSO gRPC client in MOCK mode — token=%s, user=%s", MOCK_TOKEN, MOCK_USER_ID)
+            return
 
         target = f"{host}:{port}"
         if tls:
@@ -56,6 +71,13 @@ class SSOClient:
 
     def exchange_code(self, code: str) -> SessionInfo:
         """Exchange an authorization code for an app session token."""
+        if self._mock:
+            return SessionInfo(
+                valid=True,
+                user_id=MOCK_USER_ID,
+                claims={"email": MOCK_USER_ID},
+                app_session_token=MOCK_TOKEN,
+            )
         req = session_pb2.ExchangeCodeRequest(
             code=code,
             client_id=self._client_id,
@@ -81,6 +103,19 @@ class SSOClient:
 
     def check_and_extend(self, app_session_token: str) -> SessionInfo:
         """Validate session and extend idle timeout."""
+        if self._mock:
+            if app_session_token == MOCK_TOKEN:
+                return SessionInfo(
+                    valid=True,
+                    user_id=MOCK_USER_ID,
+                    claims={"email": MOCK_USER_ID},
+                )
+            return SessionInfo(
+                valid=False,
+                user_id="",
+                claims={},
+                denial_reason="mock: token mismatch",
+            )
         req = session_pb2.CheckAndExtendRequest(
             app_id=self._client_id,
             app_session_token=app_session_token,
@@ -104,6 +139,8 @@ class SSOClient:
 
     def logout(self, app_session_token: str) -> bool:
         """Terminate the app session (global logout)."""
+        if self._mock:
+            return True
         req = session_pb2.LogoutRequest(
             app_id=self._client_id,
             app_session_token=app_session_token,
@@ -117,4 +154,5 @@ class SSOClient:
 
     def close(self):
         """Close the gRPC channel."""
-        self._channel.close()
+        if self._channel is not None:
+            self._channel.close()
