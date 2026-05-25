@@ -2,10 +2,15 @@
 
 All notable changes to MeetNote are documented here.
 
-## [Unreleased] — bugfix/summary-depth
+## [0.4.0] — 2026-05-25 — Phase 2 (SSO 단체 모드 + 멀티유저 격리)
+
+### Added
+- **단체 모드 (SSO 인증)** — OAuth 2.0 기반 SSO 인증 옵션 [ADR-007, REC-80]. backend `.env`에 `SSO_CLIENT_ID` 등 5종 변수가 채워지면 자동 활성화. SSO 미들웨어가 모든 API에 토큰 검증을 강제하고 `user_id` 기반으로 회의/녹음/화자 DB가 격리된다. plugin은 server에 `isSSOEnabled()` 조회 후 단체 모드면 "로그인이 필요합니다" prompt 표시 → SSO 로그인 → 토큰 자동 발급/갱신. 단독 모드(기본)는 동작 동일, 인증 미들웨어 미등록. 단일 binary/image에서 env로만 전환. (PurpleAuth 등 OAuth 2.0 호환 서버 지원)
 
 ### Changed
 - 요약 프롬프트 — 회의 길이/주제 수에 비례한 분량 스케일링 [ADR-005]. 짧은 회의는 기존처럼 3-5개 bullet, 긴 다주제 회의는 주제별로 7-15개까지 상세하게. 결정사항 "없음" 명시 지침, 액션아이템 누락 방지 지침 추가. (50분 7명 다주제 회의가 1줄로 뭉뚱그려지던 문제 해결)
+- 문서 — README/INSTALLATION/USER_GUIDE/OPERATIONS에 단독 모드/단체 모드 분리 안내 추가
+- 화자 라벨 vault MD 치환 책임을 plugin 단일화 [ADR-010]. backend `update_document_speaker` 호출 제거 — obsidian `vault.process`(cache 기반) 와 backend `fs.write_text`가 같은 vault MD에 동시 쓰기 발생하던 race 차단. 운영(local backend + plugin 동일 mac) 사용자의 vault MD 정합성 보장. plugin `sweepSpeakerLabelsInDocument` 단독 동작으로 기능 동일.
 
 ## [0.3.9] — 2026-05-14
 

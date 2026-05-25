@@ -4,6 +4,20 @@
 > UI/기능 변경 시 이 파일을 먼저 갱신하고, 테스트 코드를 맞춥니다.
 > 모든 시나리오는 자동화합니다. 수동 테스트 = 0.
 
+## 모드 가정 (룰 16 자동화)
+
+각 시나리오의 **default 가정**:
+
+| 가정 | 의미 |
+|------|------|
+| **[둘 다]** (default) | SSO OFF + SSO ON 모드 양쪽 동일 동작. 풀 스위트 두 트랙 모두 통과해야 함 |
+| **[OFF only]** | SSO OFF 모드 한정. SSO ON에서는 `test.skip(MEETNOTE_TEST_SSO === "1")` |
+| **[ON only]** | SSO ON 모드 한정. SSO OFF에서는 spec 자체가 `test.skip(!SSO_MODE)` (예: `10-sso-auth.spec.ts`) |
+
+명시 안 된 시나리오 = **[둘 다]** (default). 모드 한정은 시나리오 행에 명시 — 예: S37 `[OFF only]`, S57~S59 `[ON only]`.
+
+**Pre-commit hook이 두 트랙 모두 자동 실행** — 룰 16. SSO OFF 회귀 발생 시 단독 사용자 즉시 영향, SSO ON 회귀 발생 시 단체 사용자 즉시 영향. 한 트랙만 통과로 끝내지 말 것.
+
 ## 시나리오 목록
 
 ### 기본 기능
@@ -57,6 +71,7 @@
 | S25 | 수동 참석자 추가/삭제 | 06-participants.spec.ts / test_speakers.py | O |
 | S26 | 참석자 변경 시 문서 frontmatter 갱신 | 06-participants.spec.ts | O |
 | S27 | 이메일 전송 | 06-participants.spec.ts / test_email.py | O |
+| S65 | SMTP 발신 시 `Reply-To` 헤더 = 발신자 이메일 (envelope sender가 SMTP_USER로 강제되어도 받는 사람 "회신"이 발신자에게 가도록) [TASK-006] | test_email.py | O |
 
 ### 사이드패널 회의록 목록 (REC-97)
 
@@ -67,7 +82,7 @@
 | S30 | 항목 클릭 시 MD 파일 열림 | 07-recording-list.spec.ts | O |
 | S31 | MD 부재 항목 클릭 → Notice + 패널 자동 새로고침 | 07-recording-list.spec.ts | O |
 | S36 | 10개 초과 완료 회의 모두 표시 | 07-recording-list.spec.ts | O |
-| S37 | 발신자 이메일 변경 시 숨겨진 회의록 안내 | 07-recording-list.spec.ts | O |
+| S37 | 발신자 이메일 변경 시 숨겨진 회의록 안내 (**SSO OFF 한정** — SSO ON은 TASK-014 격리로 무의미, SSO ON UX는 TASK-013) | 07-recording-list.spec.ts | O |
 | S38 | pickupPendingResults 후 사이드패널 자동 새로고침 | 07-recording-list.spec.ts | O |
 
 ### 요약 생성/표시 (REC-97)
@@ -128,6 +143,21 @@
 | S60 | WebSocket disconnect 시 in-memory audio_buffer가 디스크에 WAV+meta로 자동 저장, meta에 `auto_saved_on_disconnect: true` 플래그 | test_recordings.py | O |
 | S61 | audio_buffer가 비어있으면 disconnect autosave는 None 반환 (디스크 파일 생성 안 함) | test_recordings.py | O |
 
+### 다중 사용자 강제 격리 — SSO 토큰 신뢰 경계 (TASK-014)
+
+| ID | 시나리오 | 테스트 파일 | 자동화 |
+|----|---------|-----------|:------:|
+| S62 | SSO ON 모드 — backend가 query param `user_id`를 무시하고 토큰 검증된 `request.state.user_id` 강제 사용. plugin이 임의 user_id 보내도 본인 회의만 보임 | test_recordings.py | O |
+| S63 | SSO OFF 모드 — query param `user_id` 그대로 동작 (기존 단독 사용자 회귀 검증) | test_recordings.py | O |
+| S64 | SSO ON 모드 WebSocket — 토큰에서 검증된 user_id가 plugin 보낸 config user_id를 신뢰 경계로 override (server.py `if ws_user_id: session._user_id = ws_user_id` 패턴) | test_recordings.py | O |
+
+### 운영 데이터 호환성 (Phase 1 → Phase 2 회귀 차단)
+
+| ID | 시나리오 | 테스트 파일 | 자동화 |
+|----|---------|-----------|:------:|
+| S66 | 옛 meta.json (user_id 키 자체 없음, document_name 없음) — SSO OFF 모드에서 정상 표시. Phase 1 시절 데이터 회귀 차단 | test_recordings.py | O |
+| S67 | 옛 meta.json (speaker_map 키 없음, 화자 등록 전 데이터) — `unregistered_speakers` 0으로 정상 처리 | test_recordings.py | O |
+
 ### 최종 해피 패스 (real audio full pipeline — 운영 흐름 재현)
 
 > **의도**: 단위 테스트가 아니라, 한 명의 실제 운영 사용자가 전체 사이클
@@ -152,7 +182,7 @@
 | H7 | 운영 코드와 동일한 포맷으로 /email/send 호출 — meetnote 섹션만 body (녹취록 제외), `[MeetNote] ${docName}` subject, `vault_file_path` + `include_gitlab_link` 전달 (SMTP 미설정 시 SKIP) | 99-happy-path.spec.ts | O |
 | H8 | 완성된 회의록을 Obsidian workspace activeFile로 열기 | 99-happy-path.spec.ts | O |
 
-**커버리지: 67/67 (100%)**
+**커버리지: 73/73 (100%)**
 
 ## 시나리오 상세
 

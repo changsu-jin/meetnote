@@ -67,6 +67,7 @@ import {
 	connectObsidian,
 	openSidePanel,
 	waitForPanel,
+	getTestAuthHeaders,
 	type ObsidianInstance,
 } from "../helpers/obsidian";
 
@@ -325,7 +326,7 @@ participants: []
 		await obsidian.window.waitForTimeout(2500);
 
 		// speakers DB에 실제로 등록됐는지 확인
-		const speakers = await (await fetch(`${SERVER_URL}/speakers`)).json();
+		const speakers = await (await fetch(`${SERVER_URL}/speakers`, { headers: getTestAuthHeaders() })).json();
 		expect(speakers.length).toBeGreaterThan(0);
 	});
 
@@ -391,6 +392,7 @@ participants: []
 
 		const resp = await fetch(
 			`${SERVER_URL}/participants/manual?wav_path=${encodeURIComponent(wavPath)}`,
+			{ headers: getTestAuthHeaders() },
 		);
 		const data = await resp.json();
 		const names = (data.participants || []).map((p: any) => p.name);
@@ -446,7 +448,7 @@ participants: []
 	// ── H7: 이메일 발송 (운영 코드와 동일한 포맷) ──────────
 	test("H7: 이메일 발송 (운영 포맷 — meetnote 섹션만 body)", async () => {
 		test.setTimeout(30000);
-		const statusResp = await fetch(`${SERVER_URL}/email/status`);
+		const statusResp = await fetch(`${SERVER_URL}/email/status`, { headers: getTestAuthHeaders() });
 		const status = await statusResp.json();
 		if (!status.configured) {
 			test.skip(true, "SMTP 미설정 — 이메일 스텝 SKIP");
@@ -465,7 +467,7 @@ participants: []
 
 		const resp = await fetch(`${SERVER_URL}/email/send`, {
 			method: "POST",
-			headers: { "Content-Type": "application/json" },
+			headers: { ...getTestAuthHeaders(), "Content-Type": "application/json" },
 			body: JSON.stringify({
 				recipients: [TEST_EMAIL],
 				from_address: TEST_EMAIL,

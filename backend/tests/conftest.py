@@ -135,6 +135,10 @@ def client(tmp_recordings: Path) -> TestClient:
     test_config.whisper.device = "cpu"
     test_config.diarization.huggingface_token = ""
     test_config.API_VERSION = "2.0"
+    # [TASK-014] 기본 client fixture는 SSO OFF 가정 (단독 사용자 회귀 검증).
+    # SSO ON 모드 단위 검증은 test_recordings에서 monkeypatch로 _app_config 교체.
+    from config_env import SSOConfig
+    test_config.sso = SSOConfig()  # client_id="" → enabled=False
 
     # --- Override lifespan ---
     @asynccontextmanager

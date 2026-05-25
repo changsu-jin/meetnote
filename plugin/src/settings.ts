@@ -12,6 +12,8 @@ export interface MeetNoteSettings {
 	gitlabLinkEnabled: boolean;
 	meetingFolder: string;
 	onboardingDone: boolean;
+	ssoToken: string;
+	ssoUserId: string;
 }
 
 export const DEFAULT_SETTINGS: MeetNoteSettings = {
@@ -24,6 +26,8 @@ export const DEFAULT_SETTINGS: MeetNoteSettings = {
 	gitlabLinkEnabled: true,
 	meetingFolder: "meetings",
 	onboardingDone: false,
+	ssoToken: "",
+	ssoUserId: "",
 };
 
 export class MeetNoteSettingTab extends PluginSettingTab {

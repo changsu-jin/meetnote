@@ -48,6 +48,38 @@ export TEST_VAULT_NAME  # helpers/obsidian.ts가 vault 이름 가드에 사용
 # playwright helpers/obsidian.ts가 이 env를 읽어 쓴다.
 export OBSIDIAN_CDP_URL="http://127.0.0.1:9222"
 
+# ── SSO 테스트 모드 분기 ─────────────────────────────────────────────
+# default = SSO OFF (master 호환 회귀 방지). MEETNOTE_TEST_SSO=1 일 때만
+# SSO ON 모드. .env에 SSO 변수가 있어도 OFF 모드에선 강제 unset 하여 일관성 보장.
+# 매트릭스:
+#   bash run-tests.sh                       # SSO OFF (default)
+#   MEETNOTE_TEST_SSO=1 bash run-tests.sh   # SSO ON
+if [ "${MEETNOTE_TEST_SSO:-0}" = "1" ]; then
+    TEST_SSO_MODE="ON"
+    # SSO 활성화 — 단, 외부 PurpleAuth 의존을 끊기 위해 SSOClient를 mock host로 강제.
+    # backend/auth/sso_client.py의 MOCK_HOST 분기가 모든 RPC를 가짜 valid 응답으로 처리.
+    # plugin tests/helpers/obsidian.ts의 TEST_SSO_TOKEN과 매칭.
+    export SSO_CLIENT_ID="${SSO_CLIENT_ID:-test-client-id}"
+    export SSO_CLIENT_SECRET="${SSO_CLIENT_SECRET:-test-client-secret}"
+    export SSO_SERVER_HOST="mock"
+    export SSO_SERVER_PORT="9100"
+    export SSO_AUTH_URL="${SSO_AUTH_URL:-http://mock/login}"
+    export SSO_REDIRECT_URI="${SSO_REDIRECT_URI:-http://localhost:8766/auth/callback}"
+else
+    TEST_SSO_MODE="OFF"
+    # config_env._load_dotenv는 os.environ.setdefault 정책이라 unset만으론
+    # .env가 다시 채운다. 빈 문자열로 강제 export → setdefault가 이미 set된
+    # 변수로 간주해 .env값 무시. SSOConfig.enabled=bool(client_id) → False.
+    # 단 SSO_SERVER_PORT는 int() 변환 대상이라 숫자값 유지 (enabled=False면 어차피 미사용).
+    export SSO_CLIENT_ID=""
+    export SSO_AUTH_URL=""
+    export SSO_SERVER_HOST=""
+    export SSO_SERVER_PORT="9100"
+    export SSO_CLIENT_SECRET=""
+    export SSO_REDIRECT_URI=""
+fi
+export TEST_SSO_MODE
+
 GREEN='\033[0;32m'
 RED='\033[0;31m'
 YELLOW='\033[0;33m'
@@ -99,6 +131,8 @@ step() {
 
 # ── 환경 준비 배너 ────────────────────────────────────────────
 banner "환경 준비"
+echo -e "  ${BOLD}모드${NC}: SSO ${TEST_SSO_MODE} ${GRAY}(MEETNOTE_TEST_SSO=${MEETNOTE_TEST_SSO:-0})${NC}"
+echo
 section "잔여 프로세스 정리"
 # 이전 실행이 비정상 종료되면 다음 프로세스들이 남아 있을 수 있음:
 # - bash run-tests.sh (이 스크립트 자신의 이전 인스턴스)
@@ -411,6 +445,7 @@ npx playwright test --config tests/playwright.config.ts \
     tests/e2e/07-recording-list.spec.ts \
     tests/e2e/08-summary-rendering.spec.ts \
     tests/e2e/09-silent-defense.spec.ts \
+    tests/e2e/10-sso-auth.spec.ts \
     > /tmp/meetnote-test-e2e.log 2>&1
 E2E_EXIT=$?
 kill $TAIL_PID 2>/dev/null; wait $TAIL_PID 2>/dev/null
@@ -606,6 +641,10 @@ sections = {
     '04-rename-processing': {'title': '파일 rename + 처리', 'desc': '파일 이름 변경 시 패널 반영, 처리 진행률 위치 검증', 'tests': []},
     '05-edge-cases': {'title': '에러/엣지 케이스', 'desc': '버튼 연타, 특수문자, 서버 오프라인 등 예외 상황 검증', 'tests': []},
     '06-participants': {'title': '참석자 관리', 'desc': '음성 인식 참석자, 수동 추가/삭제, 이메일 전송 검증', 'tests': []},
+    '07-recording-list': {'title': '녹음 목록 + 처리', 'desc': '대기/완료 항목 렌더링, fallback 제목, 클릭 동작, 큐, 병합 처리 검증', 'tests': []},
+    '08-summary-rendering': {'title': '요약 렌더링', 'desc': 'parseSummaryText 분기, placeholder 채움, 실패 메시지 검증', 'tests': []},
+    '09-silent-defense': {'title': '무음 녹음 다층 방어 (ADR-006)', 'desc': '트랙 종료/뮤트, pause 중 동결, readyState 가드 검증', 'tests': []},
+    '10-sso-auth': {'title': 'SSO 인증 (REC-80, ADR-007)', 'desc': '로그인 prompt, 토큰 주입, 로그아웃 흐름 검증 (SSO ON 모드 한정)', 'tests': []},
 }
 
 with open('/tmp/meetnote-test-e2e.log', 'r') as f:

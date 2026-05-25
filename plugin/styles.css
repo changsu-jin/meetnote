@@ -4,10 +4,52 @@
 	border-bottom: 1px solid var(--background-modifier-border);
 }
 
+.meetnote-sso-row {
+	display: flex;
+	justify-content: flex-end;
+	align-items: center;
+	gap: 8px;
+	margin-top: 6px;
+	font-size: 0.85em;
+	color: var(--text-muted);
+}
+
+.meetnote-login-prompt {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	justify-content: center;
+	padding: 60px 20px;
+	text-align: center;
+}
+
+.meetnote-login-title {
+	font-size: 1.5em;
+	margin-bottom: 12px;
+	color: var(--text-normal);
+}
+
+.meetnote-login-desc {
+	color: var(--text-muted);
+	margin-bottom: 24px;
+}
+
+.meetnote-login-btn {
+	font-size: 1.1em;
+	padding: 10px 32px;
+}
+
 .meetnote-panel-header {
 	display: flex;
 	justify-content: space-between;
 	align-items: center;
+}
+
+.meetnote-header-right {
+	display: flex;
+	flex-direction: column;
+	align-items: flex-end;
+	gap: 4px;
 }
 
 .meetnote-panel-title {

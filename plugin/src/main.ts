@@ -10,13 +10,14 @@ import { RecorderStatusBar } from "./recorder-view";
 import { MeetNoteSidePanel, SIDE_PANEL_VIEW_TYPE } from "./side-panel";
 import { AudioCapture } from "./audio-capture";
 import { summarize, applySummaryToVault, parseSummaryText } from "./summarizer";
-
+import { SSOAuth } from "./auth";
 
 export default class MeetNotePlugin extends Plugin {
 	settings: MeetNoteSettings;
 	isRecording = false;
 	isPaused = false;
 	ribbonIconEl: HTMLElement | null = null;
+	ssoAuth: SSOAuth;
 
 	// Test hooks — exposed for E2E specs (S32~S35, S38) + happy-path verification
 	readonly parseSummaryText = parseSummaryText;
@@ -51,6 +52,7 @@ export default class MeetNotePlugin extends Plugin {
 		await this.loadSettings();
 
 		// ── Initialize components ──────────────────────────────────────
+		this.ssoAuth = new SSOAuth(this);
 		this.backendClient = new BackendClient(this.settings.serverUrl);
 		this.writer = new MeetingWriter(this.app);
 		this.statusBar = new RecorderStatusBar(this.addStatusBarItem());
@@ -190,7 +192,8 @@ export default class MeetNotePlugin extends Plugin {
 			});
 
 		// ── Connect to backend ─────────────────────────────────────────
-		this.backendClient.connect();
+		// Check SSO and trigger login if needed
+		this.checkSSOAndConnect();
 
 		// ── Commands ───────────────────────────────────────────────────
 		this.addCommand({
@@ -265,7 +268,7 @@ export default class MeetNotePlugin extends Plugin {
 
 					console.log(`[MeetNote] File moved: ${oldPath} → ${file.path}`);
 					const baseUrl = this.getHttpBaseUrl();
-					const resp = await fetch(`${baseUrl}/recordings/update-meta`, {
+					const resp = await this.authFetch(`${baseUrl}/recordings/update-meta`, {
 						method: "POST",
 						headers: { "Content-Type": "application/json" },
 						body: JSON.stringify({
@@ -573,7 +576,7 @@ export default class MeetNotePlugin extends Plugin {
 			if (retries > 10) { clearInterval(pollPending); return; }
 			try {
 				const baseUrl = this.getHttpBaseUrl();
-				const resp = await fetch(`${baseUrl}/recordings/pending`);
+				const resp = await this.authFetch(`${baseUrl}/recordings/pending`);
 				const data = await resp.json();
 				if (data.recordings && data.recordings.length > 0) {
 					clearInterval(pollPending);
@@ -1063,7 +1066,7 @@ export default class MeetNotePlugin extends Plugin {
 		try {
 			const baseUrl = this.getHttpBaseUrl();
 			const userId = encodeURIComponent(this.settings.emailFromAddress || "");
-			const resp = await fetch(`${baseUrl}/recordings/all?user_id=${userId}`);
+			const resp = await this.authFetch(`${baseUrl}/recordings/all?user_id=${userId}`);
 			const data = await resp.json();
 			const processed = (data.recordings || []).filter((r: any) => r.processed);
 
@@ -1073,7 +1076,7 @@ export default class MeetNotePlugin extends Plugin {
 				if (!docPath) continue;
 
 				// Check if results are pending
-				const resultsResp = await fetch(`${baseUrl}/recordings/results/${filename}`);
+				const resultsResp = await this.authFetch(`${baseUrl}/recordings/results/${filename}`);
 				const results = await resultsResp.json();
 				if (!results.ok || !results.segments_data) continue;
 
@@ -1112,7 +1115,7 @@ export default class MeetNotePlugin extends Plugin {
 					}
 
 					// Mark as written
-					await fetch(`${baseUrl}/recordings/results/${filename}/written`, { method: "POST" });
+					await this.authFetch(`${baseUrl}/recordings/results/${filename}/written`, { method: "POST" });
 					new Notice(`오프라인 처리 결과 반영 완료: ${rec.document_name}`);
 
 					// Auto-refresh side panel so the recording moves from "대기 중" to "최근 회의"
@@ -1154,6 +1157,46 @@ export default class MeetNotePlugin extends Plugin {
 	private showOnboarding(): void {
 		const modal = new OnboardingModal(this.app, this);
 		modal.open();
+	}
+
+	/** Authenticated fetch — automatically attaches SSO token */
+	async authFetch(url: string, options: RequestInit = {}): Promise<Response> {
+		const headers = new Headers(options.headers || {});
+		const token = this.settings.ssoToken;
+		if (token) headers.set("Authorization", `Bearer ${token}`);
+		return fetch(url, { ...options, headers });
+	}
+
+	/** Reconnect backend with current SSO token + refresh side panel */
+	reconnectBackend(): void {
+		this.backendClient.disconnect();
+		this.backendClient.setSSOToken(this.settings.ssoToken || "");
+		this.backendClient.connect();
+
+		// Refresh side panel if open
+		const leaves = this.app.workspace.getLeavesOfType(SIDE_PANEL_VIEW_TYPE);
+		for (const leaf of leaves) {
+			const view = leaf.view as MeetNoteSidePanel;
+			if (view && typeof view.render === "function") {
+				view.render();
+			}
+		}
+	}
+
+	/** Check if SSO is enabled on the server and trigger login if needed */
+	async checkSSOAndConnect(): Promise<void> {
+		const ssoEnabled = await this.ssoAuth.isSSOEnabled();
+
+		if (ssoEnabled && !this.settings.ssoToken) {
+			// SSO required but no token — side panel will show login prompt
+			return;
+		}
+
+		// Set token (if any) and connect
+		if (this.settings.ssoToken) {
+			this.backendClient.setSSOToken(this.settings.ssoToken);
+		}
+		this.backendClient.connect();
 	}
 }
 

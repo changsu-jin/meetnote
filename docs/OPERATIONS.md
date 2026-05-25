@@ -211,8 +211,44 @@ docker compose up -d   # 재시작
 0 3 * * * cd ~/meetnote/backend && bash tools/migrate.sh export ./data /backup/meetnote_$(date +\%Y\%m\%d).tar.gz
 ```
 
+### 시나리오 6: 단독 → 단체 모드 전환 (SSO 활성화)
+
+> 기존에 단독 모드로 운영하던 서버에 SSO를 켤 때.
+
+```bash
+# 1. SSO 서버(예: PurpleAuth) 운영팀에서 client_id/secret/URL 발급
+# 2. backend/.env에 SSO 변수 5종 추가 (INSTALLATION.md "단체 모드 SSO 인증 셋업" 참고)
+# 3. 서버 재기동
+docker compose restart
+# 4. 로그 확인 (SSO 미들웨어 등록 여부)
+docker compose logs | grep "SSO authentication enabled"
+# 5. 플러그인 사이드 패널 → "로그인이 필요합니다" prompt 보이면 정상
+```
+
+**주의**: 기존 녹음 데이터는 `user_id`가 비어 있어 SSO 사용자가 본인 회의로 인식하지 못합니다. 별도 마이그레이션 스크립트가 필요합니다 (현재 미제공 — 필요 시 issue 등록).
+
+### 시나리오 7: 단체 모드 SSO 토큰 정책
+
+| 항목 | 정책 |
+|------|------|
+| 토큰 발급 | SSO 로그인 시 자동 |
+| 갱신 | API 요청 시 자동 (서버가 SSO에 `check_and_extend` 호출) |
+| 만료 | 자동 갱신 실패 → 플러그인이 "로그인 필요" prompt로 복귀 |
+| 강제 로그아웃 | 사이드 패널 우상단 "로그아웃" 버튼 |
+| 다중 사용자 동시 사용 | 가능 — 각자 발급받은 토큰으로 `user_id` 격리 |
+| 격리 메커니즘 (TASK-014) | backend가 `request.state.user_id`(토큰 검증 값)를 신뢰 경계로 강제. plugin이 query param `user_id`를 다른 값으로 보내도 무시 — `_effective_user_id` (server.py) |
+| 회의록 공유 (TASK-006) | 본인이 SMTP 이메일 발송. envelope sender는 `SMTP_USER`로 강제되지만 `Reply-To` 헤더가 발신자 이메일 → 받는 사람 "회신" 시 발신자에게 직접 |
+
 ---
 
 ## 환경변수 참조
 
 전체 환경변수 목록은 [설치 가이드 — 서버 환경변수](INSTALLATION.md#서버-환경변수-env)를 참고하세요.
+
+### 단체 모드(SSO) 핵심 변수
+
+| 변수 | 역할 |
+|------|------|
+| `SSO_CLIENT_ID` | **모드 활성화 키** — 비면 단독 모드, 값 있으면 단체 모드 |
+| `SSO_AUTH_URL` / `SSO_SERVER_HOST` / `SSO_SERVER_PORT` | SSO 서버 위치 |
+| `SSO_CLIENT_SECRET` / `SSO_REDIRECT_URI` | OAuth 2.0 통신 |

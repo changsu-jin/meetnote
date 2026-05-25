@@ -130,10 +130,16 @@ export class BackendClient {
 	private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 	private shouldReconnect = false;
 	private _connected = false;
+	private _ssoToken = "";
 
 	constructor(serverUrl: string) {
 		this.serverUrl = serverUrl;
 		this.httpBaseUrl = this.deriveHttpBaseUrl(serverUrl);
+	}
+
+	/** Set SSO token for WebSocket authentication */
+	setSSOToken(token: string): void {
+		this._ssoToken = token;
 	}
 
 	/** Derive the HTTP base URL from a WebSocket URL, stripping the /ws path. */
@@ -269,9 +275,12 @@ export class BackendClient {
 
 	private async httpStop(): Promise<void> {
 		try {
+			const headers: Record<string, string> = {};
+			if (this._ssoToken) headers["Authorization"] = `Bearer ${this._ssoToken}`;
 			const response = await requestUrl({
 				url: `${this.httpBaseUrl}/stop`,
 				method: "POST",
+				headers,
 			});
 			console.log("[BackendClient] HTTP stop response:", response.json);
 		} catch (err) {
@@ -296,9 +305,12 @@ export class BackendClient {
 	// ── HTTP methods ───────────────────────────────────────────────────
 
 	async fetchStatus(): Promise<BackendStatus> {
+		const headers: Record<string, string> = {};
+		if (this._ssoToken) headers["Authorization"] = `Bearer ${this._ssoToken}`;
 		const response = await requestUrl({
 			url: `${this.httpBaseUrl}/status`,
 			method: "GET",
+			headers,
 		});
 		return response.json as BackendStatus;
 	}
@@ -313,7 +325,10 @@ export class BackendClient {
 		}
 
 		try {
-			this.ws = new WebSocket(this.serverUrl);
+			const wsUrl = this._ssoToken
+			? `${this.serverUrl}${this.serverUrl.includes("?") ? "&" : "?"}token=${this._ssoToken}`
+			: this.serverUrl;
+		this.ws = new WebSocket(wsUrl);
 		} catch (err) {
 			console.error("[BackendClient] Failed to create WebSocket:", err);
 			this.scheduleReconnect();

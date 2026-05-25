@@ -66,6 +66,10 @@ export async function connectObsidian(): Promise<ObsidianInstance> {
 		);
 	}
 
+	// SSO ON 모드면 모든 spec 시작 전에 자동으로 mock 토큰 주입.
+	// (SSO OFF 모드에선 no-op — 회귀 영향 없음)
+	await injectMockSSOTokenIfNeeded(window);
+
 	return { browser, window };
 }
 
@@ -84,6 +88,62 @@ export async function openSidePanel(window: Page): Promise<void> {
 
 export async function waitForPanel(window: Page): Promise<void> {
 	await window.waitForSelector(".meetnote-side-panel", { timeout: 10000 });
+}
+
+/**
+ * SSO ON 모드(`MEETNOTE_TEST_SSO=1`)일 때 테스트용 가짜 SSO 토큰을 plugin
+ * settings에 사전 주입한다. 실제 PurpleAuth 로그인을 우회해 인증된 상태로
+ * 테스트 시나리오를 진행할 수 있게 한다.
+ *
+ * 짝꿍: backend의 mock SSOClient(이 토큰을 항상 valid로 응답).
+ *
+ * SSO OFF 모드(default)에선 no-op.
+ */
+export const TEST_SSO_TOKEN = "test-mock-sso-token-fixed";
+export const TEST_SSO_USER_ID = "cs.jin@purple.io";
+
+/**
+ * SSO ON 모드일 때 테스트가 server에 직접 fetch 할 때 사용할 인증 헤더.
+ * SSO OFF 모드에선 빈 객체 — 회귀 영향 없음.
+ *
+ * 사용 예:
+ *   await fetch(`${baseUrl}/api`, { headers: { ...getTestAuthHeaders(), 'Content-Type': 'application/json' } })
+ */
+export function getTestAuthHeaders(): Record<string, string> {
+	if (process.env.MEETNOTE_TEST_SSO !== "1") return {};
+	return { Authorization: `Bearer ${TEST_SSO_TOKEN}` };
+}
+
+export async function injectMockSSOTokenIfNeeded(window: Page): Promise<void> {
+	if (process.env.MEETNOTE_TEST_SSO !== "1") return;
+	await window.evaluate(
+		async ({ token, userId }) => {
+			const plugin = (window as any).app.plugins.plugins["meetnote"];
+			if (!plugin) return;
+			plugin.settings.ssoToken = token;
+			plugin.settings.ssoUserId = userId;
+			await plugin.saveSettings();
+			// backend client에도 토큰 반영해 WebSocket 재연결 시 사용
+			if (typeof plugin.reconnectBackend === "function") {
+				plugin.reconnectBackend();
+			}
+		},
+		{ token: TEST_SSO_TOKEN, userId: TEST_SSO_USER_ID },
+	);
+}
+
+/** 테스트 중 SSO 토큰 강제 클리어 — "로그인 필요" prompt 시나리오 검증용 */
+export async function clearSSOToken(window: Page): Promise<void> {
+	await window.evaluate(async () => {
+		const plugin = (window as any).app.plugins.plugins["meetnote"];
+		if (!plugin) return;
+		plugin.settings.ssoToken = "";
+		plugin.settings.ssoUserId = "";
+		await plugin.saveSettings();
+		if (typeof plugin.reconnectBackend === "function") {
+			plugin.reconnectBackend();
+		}
+	});
 }
 
 /**

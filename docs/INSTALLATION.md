@@ -5,9 +5,28 @@
 
 ---
 
-## 설치 방법 개요
+## 인증 방식 결정 (단독 / 단체)
 
-MeetNote 서버는 **macOS 로컬(venv)** 또는 **Docker** 두 가지 방식으로 실행할 수 있습니다.
+MeetNote 서버는 두 가지 인증 모드를 지원합니다. **`SSO_CLIENT_ID` 환경변수 유무**로 결정됩니다.
+
+| | **단독 모드 (개인)** | **단체 모드 (SSO)** |
+|---|---|---|
+| **대상** | 본인 1명 사용 | 팀/조직 공유 사용 |
+| **인증** | 없음 (또는 단순 `API_KEY`) | OAuth 2.0 SSO (예: PurpleAuth) |
+| **계정 분리** | 없음 (전부 본인 데이터) | `user_id` 기반 자동 격리. 다른 사용자 회의 안 보임. **SSO 토큰의 user_id가 신뢰 경계** — backend가 client 보낸 user_id 무시하고 토큰 값 강제 (TASK-014) |
+| **회의록 공유** | 본인이 이메일 발송 | 본인이 이메일 발송. 받는 사람 "회신" 시 발신자 이메일로 (TASK-006, `Reply-To` 헤더) |
+| **서버 셋업** | 기본 (`.env`에 SSO 변수 0건) | `.env`에 SSO 변수 5종 채움 |
+| **플러그인 UX** | 바로 사용 | 첫 사용 시 "로그인이 필요합니다" prompt → SSO 로그인 → 토큰 발급 |
+
+> 단일 binary/image입니다. 같은 서버에서 SSO env만 채우면 단체 모드로 전환됩니다. 단독→단체 전환 시 기존 녹음 데이터는 `user_id` 가 비어있어 별도 마이그레이션이 필요합니다.
+
+상세 셋업: [단체 모드 SSO 인증 셋업](#단체-모드-sso-인증-셋업) 섹션 참고.
+
+---
+
+## 설치 방법 개요 (서버 실행 방식)
+
+서버 실행 방식은 **macOS 로컬(venv)** 또는 **Docker** 두 가지 — 인증 모드와 직교(어느 조합이든 가능).
 
 | | macOS 로컬 (개인 사용) | Docker (팀 공용 서버) |
 |---|---|---|
@@ -17,7 +36,7 @@ MeetNote 서버는 **macOS 로컬(venv)** 또는 **Docker** 두 가지 방식으
 | **모델 다운로드** | 최초 실행 시 자동 다운로드 (~5GB) | Docker 이미지에 포함 |
 | **HuggingFace 토큰** | **필요** (최초 1회 발급) | **불필요** |
 | **설치 난이도** | 보통 (스크립트 실행) | 쉬움 (docker compose up) |
-| **추천 상황** | **대부분의 사용자** | 사내 GPU 서버가 있을 때 |
+| **추천 상황** | **단독 모드 대부분의 사용자** | 단체 모드 또는 GPU 서버 공용 |
 
 > 어떤 방식이든 **Obsidian 플러그인 설치**는 동일합니다.
 
@@ -178,8 +197,63 @@ Docker, macOS 로컬 모두 `.env` 파일로 서버 설정을 관리합니다. �
 | `ENCRYPTION_ENABLED` | `false` | 녹음 파일 암호화 |
 | `AUTO_DELETE_DAYS` | `0` | 녹음 자동 삭제 (0 = 비활성) |
 | `SERVER_PORT` | `8765` | 서버 포트 |
+| `SSO_AUTH_URL` | (없음) | **단체 모드** SSO 로그인 페이지 URL (브라우저 리다이렉트) |
+| `SSO_SERVER_HOST` | (없음) | **단체 모드** SSO gRPC 서버 호스트 (예: PurpleAuth) |
+| `SSO_SERVER_PORT` | `9100` | **단체 모드** SSO gRPC 서버 포트 |
+| `SSO_CLIENT_ID` | (없음) | **단체 모드 활성화 키** — 값이 있으면 SSO 미들웨어 등록, 모든 API에 토큰 인증 강제 |
+| `SSO_CLIENT_SECRET` | (없음) | **단체 모드** OAuth client secret |
+| `SSO_REDIRECT_URI` | (없음) | **단체 모드** OAuth callback URL (예: `http://localhost:8765/auth/callback`) |
 
 > 발신자 이메일(From)은 서버가 아닌 **플러그인 설정**에서 관리합니다.
+> **단체 모드 진입은 `SSO_CLIENT_ID`가 결정** — 비어 있으면 SSO 미들웨어 미등록(=단독 모드), 값 있으면 등록(=단체 모드).
+
+---
+
+## 단체 모드 SSO 인증 셋업
+
+> 조직 단위 사용. 단독 모드 사용자는 이 섹션 건너뜁니다.
+
+### 1. 사전 준비
+
+SSO 서버(예: PurpleAuth) 운영팀에서 다음 정보를 받습니다:
+- 인증 URL (브라우저 리다이렉트용)
+- gRPC 서버 host:port
+- OAuth client ID / client secret
+- callback redirect URI (서버 외부 노출 주소)
+
+### 2. backend `.env`에 SSO 변수 추가
+
+```bash
+# 단체 모드 — SSO 인증 활성화
+SSO_AUTH_URL=https://auth.your-org.com
+SSO_SERVER_HOST=auth.your-org.com
+SSO_SERVER_PORT=9100
+SSO_CLIENT_ID=meetnote-prod
+SSO_CLIENT_SECRET=<secret>
+SSO_REDIRECT_URI=https://meetnote.your-org.com/auth/callback
+```
+
+### 3. 서버 재기동 → 로그로 확인
+
+```bash
+docker compose restart  # 또는 venv 재기동
+docker compose logs | grep "SSO authentication enabled"
+# → SSO authentication enabled (server=auth.your-org.com:9100).
+```
+
+### 4. 플러그인에서 검증
+
+- Obsidian 사이드 패널 열기 → **"로그인이 필요합니다"** prompt
+- "로그인" 클릭 → SSO 페이지 → 인증 → 토큰 자동 발급
+- 사이드 패널 우상단에 사용자 ID + "로그아웃" 버튼 표시
+
+### 5. 운영 정책
+
+- 토큰 유효 기간은 SSO 서버 정책 따름. 만료 시 자동 갱신 시도 → 실패하면 로그인 prompt 재표시
+- 회의/녹음/화자 DB는 `user_id` 기준 격리. 다른 사용자가 동일 서버 사용해도 본인 데이터만 보임
+- 단독 → 단체 전환 시 기존 녹음의 `user_id`가 비어 있어 별도 마이그레이션 스크립트 필요 (현재 미제공)
+
+---
 
 ---
 

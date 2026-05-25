@@ -1,7 +1,17 @@
 """Tests for security: path traversal, API key auth, corrupt data handling."""
 
 import json
+import os
 from pathlib import Path
+
+import pytest
+
+# SSO ON 모드(SSO_CLIENT_ID 설정)에선 server.py가 APIKeyMiddleware 대신
+# SSOAuthMiddleware를 등록하므로 APIKey 관련 테스트는 의미가 없어 skip.
+SKIP_IF_SSO = pytest.mark.skipif(
+    bool(os.environ.get("SSO_CLIENT_ID")),
+    reason="APIKey middleware not installed in SSO mode",
+)
 
 
 # ── S10: Path traversal defense ──
@@ -73,6 +83,7 @@ def test_requeue_with_corrupt_meta(client, sample_processed_wav):
 
 # ── S12: API Key authentication ──
 
+@SKIP_IF_SSO
 def test_api_key_health_bypasses_auth(client):
     """Health endpoint should work without API key."""
     import server
@@ -89,6 +100,7 @@ def test_api_key_health_bypasses_auth(client):
         server._app_config.server.api_key = original
 
 
+@SKIP_IF_SSO
 def test_api_key_rejects_without_token(client):
     """Non-health endpoints should reject without valid token when API key is set."""
     import server
@@ -105,6 +117,7 @@ def test_api_key_rejects_without_token(client):
         server._app_config.server.api_key = original
 
 
+@SKIP_IF_SSO
 def test_api_key_accepts_valid_token(client):
     """Should accept requests with valid Bearer token."""
     import server
@@ -119,6 +132,7 @@ def test_api_key_accepts_valid_token(client):
         server._app_config.server.api_key = original
 
 
+@SKIP_IF_SSO
 def test_api_key_rejects_wrong_token(client):
     """Should reject requests with wrong Bearer token."""
     import server
