@@ -2,7 +2,7 @@
 
 All notable changes to MeetNote are documented here.
 
-## [Unreleased] — phase2/auth
+## [0.4.0] — 2026-05-25 — Phase 2 (SSO 단체 모드 + 멀티유저 격리)
 
 ### Added
 - **단체 모드 (SSO 인증)** — OAuth 2.0 기반 SSO 인증 옵션 [ADR-007, REC-80]. backend `.env`에 `SSO_CLIENT_ID` 등 5종 변수가 채워지면 자동 활성화. SSO 미들웨어가 모든 API에 토큰 검증을 강제하고 `user_id` 기반으로 회의/녹음/화자 DB가 격리된다. plugin은 server에 `isSSOEnabled()` 조회 후 단체 모드면 "로그인이 필요합니다" prompt 표시 → SSO 로그인 → 토큰 자동 발급/갱신. 단독 모드(기본)는 동작 동일, 인증 미들웨어 미등록. 단일 binary/image에서 env로만 전환. (PurpleAuth 등 OAuth 2.0 호환 서버 지원)
