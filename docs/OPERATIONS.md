@@ -236,6 +236,8 @@ docker compose logs | grep "SSO authentication enabled"
 | 만료 | 자동 갱신 실패 → 플러그인이 "로그인 필요" prompt로 복귀 |
 | 강제 로그아웃 | 사이드 패널 우상단 "로그아웃" 버튼 |
 | 다중 사용자 동시 사용 | 가능 — 각자 발급받은 토큰으로 `user_id` 격리 |
+| 격리 메커니즘 (TASK-014) | backend가 `request.state.user_id`(토큰 검증 값)를 신뢰 경계로 강제. plugin이 query param `user_id`를 다른 값으로 보내도 무시 — `_effective_user_id` (server.py) |
+| 회의록 공유 (TASK-006) | 본인이 SMTP 이메일 발송. envelope sender는 `SMTP_USER`로 강제되지만 `Reply-To` 헤더가 발신자 이메일 → 받는 사람 "회신" 시 발신자에게 직접 |
 
 ---
 
