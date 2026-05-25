@@ -57,6 +57,7 @@
 | S25 | 수동 참석자 추가/삭제 | 06-participants.spec.ts / test_speakers.py | O |
 | S26 | 참석자 변경 시 문서 frontmatter 갱신 | 06-participants.spec.ts | O |
 | S27 | 이메일 전송 | 06-participants.spec.ts / test_email.py | O |
+| S65 | SMTP 발신 시 `Reply-To` 헤더 = 발신자 이메일 (envelope sender가 SMTP_USER로 강제되어도 받는 사람 "회신"이 발신자에게 가도록) [TASK-006] | test_email.py | O |
 
 ### 사이드패널 회의록 목록 (REC-97)
 
@@ -160,7 +161,7 @@
 | H7 | 운영 코드와 동일한 포맷으로 /email/send 호출 — meetnote 섹션만 body (녹취록 제외), `[MeetNote] ${docName}` subject, `vault_file_path` + `include_gitlab_link` 전달 (SMTP 미설정 시 SKIP) | 99-happy-path.spec.ts | O |
 | H8 | 완성된 회의록을 Obsidian workspace activeFile로 열기 | 99-happy-path.spec.ts | O |
 
-**커버리지: 70/70 (100%)**
+**커버리지: 71/71 (100%)**
 
 ## 시나리오 상세
 

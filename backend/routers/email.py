@@ -104,6 +104,9 @@ def _send_via_smtp(to: str, subject: str, body: str, from_address: str) -> None:
     msg = MIMEMultipart("alternative")
     msg["Subject"] = subject
     msg["From"] = from_address
+    # [TASK-006] Reply-To 헤더 — SMTP envelope sender가 SMTP_USER로 강제되어 받는 쪽에
+    # SMTP 계정으로 표시되더라도, 받는 사람이 "회신" 누르면 발신자 이메일로 가게.
+    msg["Reply-To"] = from_address
     msg["To"] = to
     msg.attach(MIMEText(body, "plain", "utf-8"))
     msg.attach(MIMEText(html_body, "html", "utf-8"))
