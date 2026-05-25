@@ -11,7 +11,7 @@ from fastapi import APIRouter
 from pydantic import BaseModel
 
 import routers.shared as shared
-from routers.shared import get_config, parse_speaker_map, update_document_speaker
+from routers.shared import get_config, parse_speaker_map
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -126,10 +126,8 @@ async def register_speaker(req: SpeakerRegisterFromFileRequest):
                 meta["speaker_map"][req.speaker_label] = {"name": req.name, "email": req.email}
                 meta_path.write_text(json.dumps(meta, ensure_ascii=False))
 
-                if old_display_name and old_display_name != req.name:
-                    doc_path = meta.get("document_path", "")
-                    if doc_path:
-                        update_document_speaker(doc_path, old_display_name, req.name)
+                # [ADR-010] vault MD 쓰기는 plugin이 책임 (sweepSpeakerLabelsInDocument).
+                # backend가 fs write하면 obsidian vault.process와 race.
         except Exception as exc:
             logger.warning("Failed to update meta/document: %s", exc)
 
@@ -253,11 +251,7 @@ async def reassign_speaker(req: SpeakerReassignRequest):
     meta["speaker_map"][req.speaker_label] = {"name": req.new_name, "email": req.new_email}
     meta_path.write_text(json.dumps(meta, ensure_ascii=False))
 
-    # Update document
-    doc_path = meta.get("document_path", "")
-    if doc_path and req.old_name != req.new_name:
-        update_document_speaker(doc_path, req.old_name, req.new_name)
-
+    # [ADR-010] vault MD 쓰기는 plugin이 책임 (sweepSpeakerLabelsInDocument).
     logger.info("Speaker reassigned: %s -> %s (label=%s)", req.old_name, req.new_name, req.speaker_label)
 
     return {"ok": True, "old_name": req.old_name, "new_name": req.new_name, "speaker_id": new_profile.id}

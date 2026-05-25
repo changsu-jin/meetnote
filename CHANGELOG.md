@@ -10,6 +10,7 @@ All notable changes to MeetNote are documented here.
 ### Changed
 - 요약 프롬프트 — 회의 길이/주제 수에 비례한 분량 스케일링 [ADR-005]. 짧은 회의는 기존처럼 3-5개 bullet, 긴 다주제 회의는 주제별로 7-15개까지 상세하게. 결정사항 "없음" 명시 지침, 액션아이템 누락 방지 지침 추가. (50분 7명 다주제 회의가 1줄로 뭉뚱그려지던 문제 해결)
 - 문서 — README/INSTALLATION/USER_GUIDE/OPERATIONS에 단독 모드/단체 모드 분리 안내 추가
+- 화자 라벨 vault MD 치환 책임을 plugin 단일화 [ADR-010]. backend `update_document_speaker` 호출 제거 — obsidian `vault.process`(cache 기반) 와 backend `fs.write_text`가 같은 vault MD에 동시 쓰기 발생하던 race 차단. 운영(local backend + plugin 동일 mac) 사용자의 vault MD 정합성 보장. plugin `sweepSpeakerLabelsInDocument` 단독 동작으로 기능 동일.
 
 ## [0.3.9] — 2026-05-14
 

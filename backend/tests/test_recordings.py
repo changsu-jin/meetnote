@@ -89,6 +89,47 @@ def test_websocket_token_user_id_overrides_session():
     assert session._user_id != "fake-attacker@example.com"
 
 
+def test_legacy_meta_without_user_id_visible_in_sso_off(client, tmp_recordings):
+    """[S66] 옛 meta.json (user_id 키 자체 없음) — SSO OFF 모드에서 정상 표시.
+    Phase 1 시절 옛 데이터 회귀 차단 (마이그레이션 안 한 사용자)."""
+    import io, json, struct, wave as wave_mod
+
+    # 옛 구조: user_id 키 자체 없음, document_name도 없음
+    wav = tmp_recordings / "legacy_20260101_120000.wav"
+    buf = io.BytesIO()
+    with wave_mod.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(struct.pack("<16000h", *([0] * 16000)))
+    wav.write_bytes(buf.getvalue())
+    # meta에 user_id, document_name 둘 다 없음 (옛 v0.1 구조)
+    wav.with_suffix(".meta.json").write_text(json.dumps({"started_at": "2026-01-01T12:00:00"}))
+
+    # SSO OFF: query param user_id 없으면 모든 항목 (옛 데이터 포함) 반환
+    data = client.get("/recordings/all").json()
+    recs = data["recordings"]
+    assert len(recs) >= 1, "옛 meta(user_id 없음)도 표시되어야 함"
+    # filename fallback으로 표시 (document_name 없음)
+    assert any(r["filename"] == wav.name for r in recs)
+
+
+def test_legacy_meta_without_speaker_map(client, sample_processed_wav):
+    """[S67] 옛 meta.json (speaker_map 없음) — unregistered_speakers 0으로 정상 처리.
+    Phase 1 시절 화자 등록 전 데이터 회귀 차단."""
+    import json
+    meta_path = sample_processed_wav.with_suffix(".meta.json")
+    meta = json.loads(meta_path.read_text())
+    # speaker_map 키 제거 (옛 구조 시뮬)
+    meta.pop("speaker_map", None)
+    meta.pop("embeddings", None)
+    meta_path.write_text(json.dumps(meta, ensure_ascii=False))
+
+    data = client.get("/recordings/all").json()
+    rec = next(r for r in data["recordings"] if r["filename"] == sample_processed_wav.name)
+    assert rec["unregistered_speakers"] == 0, "speaker_map 없는 옛 meta는 0으로 처리"
+
+
 def test_all_shows_processed_and_pending(client, sample_wav, sample_processed_wav):
     # sample_processed_wav is the same file with a .done marker added by fixture
     # We need a second unprocessed file

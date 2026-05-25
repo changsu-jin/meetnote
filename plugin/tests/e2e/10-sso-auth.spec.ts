@@ -92,14 +92,16 @@ test("S59: 로그아웃 → 토큰 클리어 + 로그인 prompt 복귀", async (
 
 	// 로그아웃 버튼 클릭 (Notice 처리 + saveSettings + reconnectBackend)
 	await obsidian.window.locator(".meetnote-sso-row button:has-text('로그아웃')").first().click({ force: true });
-	await obsidian.window.waitForTimeout(800);
 
-	// settings에서 토큰이 비워졌는지 확인
-	const tokenAfter = await obsidian.window.evaluate(() => {
-		const plugin = (window as any).app.plugins.plugins["meetnote"];
-		return plugin.settings.ssoToken;
-	});
-	expect(tokenAfter).toBe("");
+	// settings.ssoToken 비워질 때까지 polling — fixed timeout 대신 race-free.
+	// 직전 spec이 짧으면 isSSOEnabled fetch / saveSettings race로 비움이 늦어질 수 있음.
+	await expect.poll(
+		async () => await obsidian.window.evaluate(() => {
+			const plugin = (window as any).app.plugins.plugins["meetnote"];
+			return plugin.settings.ssoToken;
+		}),
+		{ timeout: 5000, intervals: [100, 200, 400] },
+	).toBe("");
 
 	// 로그인 prompt 다시 보임
 	await rerenderSidePanel();

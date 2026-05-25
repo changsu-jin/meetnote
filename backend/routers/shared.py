@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -78,55 +77,6 @@ def save_embeddings_to_meta(wav_path: str, embeddings: dict, speaker_map: dict) 
         logger.warning("Failed to save embeddings to meta: %s", exc)
 
 
-def update_document_speaker(document_path: str, old_name: str, new_name: str) -> None:
-    """Replace a speaker name in the vault document (text + frontmatter).
-
-    document_path can be absolute or relative. For relative paths,
-    we look up the vault_file_path from the recording's meta.json.
-    """
-    # Try absolute path first
-    full_path = Path(document_path)
-    if not full_path.is_absolute():
-        # Try to find via meta files in recordings directory
-        recordings_dir = Path(get_config().get("audio", {}).get("save_path", "./data/recordings"))
-        for meta_file in recordings_dir.glob("*.meta.json"):
-            try:
-                import json as _json
-                meta = _json.loads(meta_file.read_text())
-                if meta.get("document_path") == document_path:
-                    vault_path = meta.get("vault_file_path", "")
-                    if vault_path and Path(vault_path).exists():
-                        full_path = Path(vault_path)
-                        break
-            except Exception:
-                continue
-
-    if not full_path.exists():
-        logger.warning("Document not found: %s", document_path)
-        return
-
-    try:
-        content = full_path.read_text(encoding="utf-8")
-        updated = content
-        # Specific patterns (bold/blockquote/yaml list/punctuation-bounded)
-        updated = updated.replace(f"**{old_name}**", f"**{new_name}**")
-        updated = re.sub(rf"> {re.escape(old_name)} ", f"> {new_name} ", updated)
-        updated = updated.replace(f"  - {old_name}", f"  - {new_name}")
-        updated = re.sub(
-            rf"({re.escape(old_name)})(,|\s|\()",
-            rf"{new_name}\2",
-            updated,
-        )
-        # Catch-all for Claude-generated summary text where the label is followed by
-        # Korean particles (이/가/을/를/은/는/의/에/에서 ...) — negative lookahead on
-        # digits so "화자1" does not also match "화자10", "화자11" ...
-        updated = re.sub(
-            rf"{re.escape(old_name)}(?!\d)",
-            new_name,
-            updated,
-        )
-        if updated != content:
-            full_path.write_text(updated, encoding="utf-8")
-            logger.info("Document updated: %s → %s in %s", old_name, new_name, full_path)
-    except Exception as exc:
-        logger.warning("Failed to update document %s: %s", document_path, exc)
+# [ADR-010] update_document_speaker 제거 — vault MD 쓰기는 plugin 책임
+# (plugin sweepSpeakerLabelsInDocument 단독). backend가 fs.write_text 하면
+# obsidian vault.process(cache 기반) 과 race → H6 happy path 사고.
