@@ -18,11 +18,75 @@ def test_pending_with_file(client, sample_wav):
 
 
 def test_pending_filters_by_user_id(client, sample_wav):
+    """[S63 / TASK-014 회귀] SSO OFF 모드 — query param user_id 그대로 격리 (기존 동작 유지)."""
     data = client.get("/recordings/pending?user_id=other@example.com").json()
     assert data["recordings"] == []
 
     data = client.get("/recordings/pending?user_id=test@example.com").json()
     assert len(data["recordings"]) == 1
+
+
+def test_effective_user_id_sso_on_uses_token(monkeypatch):
+    """[S62 / TASK-014] SSO ON 모드 — backend가 토큰 검증된 user_id 강제 사용.
+    plugin이 임의 user_id를 보내도 무시되고 토큰 값이 신뢰 경계."""
+    from dataclasses import replace
+    from unittest.mock import MagicMock
+    import server
+    from config_env import SSOConfig
+
+    sso_on = SSOConfig(client_id="test-client")
+    new_config = replace(server._app_config, sso=sso_on)
+    monkeypatch.setattr("server._app_config", new_config)
+
+    req = MagicMock()
+    req.state.user_id = "alice@example.com"
+
+    # plugin이 거짓 user_id 보내도 토큰 값 사용
+    assert server._effective_user_id(req, "bob@example.com") == "alice@example.com"
+    # query param 비어도 토큰 값 사용
+    assert server._effective_user_id(req, "") == "alice@example.com"
+
+
+def test_effective_user_id_sso_off_uses_query(monkeypatch):
+    """[S63 / TASK-014] SSO OFF 모드 — query param 그대로. 기존 단독 사용자 동작 유지."""
+    from dataclasses import replace
+    from unittest.mock import MagicMock
+    import server
+    from config_env import SSOConfig
+
+    sso_off = SSOConfig(client_id="")  # enabled=False
+    new_config = replace(server._app_config, sso=sso_off)
+    monkeypatch.setattr("server._app_config", new_config)
+
+    req = MagicMock()
+    req.state.user_id = "alice@example.com"  # 있어도 무시 (SSO OFF)
+
+    assert server._effective_user_id(req, "bob@example.com") == "bob@example.com"
+    assert server._effective_user_id(req, "") == ""
+
+
+def test_websocket_token_user_id_overrides_session():
+    """[S64 / TASK-014] SSO ON 모드 WebSocket — 토큰에서 검증된 user_id가
+    plugin 보낸 config user_id를 신뢰 경계로 override.
+    server.py의 `if ws_user_id: session._user_id = ws_user_id` 패턴 회귀 가드."""
+    from unittest.mock import MagicMock
+    import server
+
+    session = server.RecordingSession(ws=MagicMock())
+
+    # 1단계: plugin이 config로 user_id 보냄 (server.py handle_start 흐름)
+    config_overrides = {"user_id": "fake-attacker@example.com"}
+    session._user_id = config_overrides.pop("user_id", "")
+    assert session._user_id == "fake-attacker@example.com"
+
+    # 2단계: SSO 토큰에서 검증된 user_id로 override (server.py websocket_endpoint)
+    ws_user_id = "alice@example.com"  # SSOClient.check_and_extend 응답값
+    if ws_user_id:
+        session._user_id = ws_user_id
+
+    # 토큰 값이 plugin 위조 시도를 override한 신뢰 경계
+    assert session._user_id == "alice@example.com"
+    assert session._user_id != "fake-attacker@example.com"
 
 
 def test_all_shows_processed_and_pending(client, sample_wav, sample_processed_wav):

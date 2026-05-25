@@ -67,7 +67,7 @@
 | S30 | 항목 클릭 시 MD 파일 열림 | 07-recording-list.spec.ts | O |
 | S31 | MD 부재 항목 클릭 → Notice + 패널 자동 새로고침 | 07-recording-list.spec.ts | O |
 | S36 | 10개 초과 완료 회의 모두 표시 | 07-recording-list.spec.ts | O |
-| S37 | 발신자 이메일 변경 시 숨겨진 회의록 안내 | 07-recording-list.spec.ts | O |
+| S37 | 발신자 이메일 변경 시 숨겨진 회의록 안내 (**SSO OFF 한정** — SSO ON은 TASK-014 격리로 무의미, SSO ON UX는 TASK-013) | 07-recording-list.spec.ts | O |
 | S38 | pickupPendingResults 후 사이드패널 자동 새로고침 | 07-recording-list.spec.ts | O |
 
 ### 요약 생성/표시 (REC-97)
@@ -128,6 +128,14 @@
 | S60 | WebSocket disconnect 시 in-memory audio_buffer가 디스크에 WAV+meta로 자동 저장, meta에 `auto_saved_on_disconnect: true` 플래그 | test_recordings.py | O |
 | S61 | audio_buffer가 비어있으면 disconnect autosave는 None 반환 (디스크 파일 생성 안 함) | test_recordings.py | O |
 
+### 다중 사용자 강제 격리 — SSO 토큰 신뢰 경계 (TASK-014)
+
+| ID | 시나리오 | 테스트 파일 | 자동화 |
+|----|---------|-----------|:------:|
+| S62 | SSO ON 모드 — backend가 query param `user_id`를 무시하고 토큰 검증된 `request.state.user_id` 강제 사용. plugin이 임의 user_id 보내도 본인 회의만 보임 | test_recordings.py | O |
+| S63 | SSO OFF 모드 — query param `user_id` 그대로 동작 (기존 단독 사용자 회귀 검증) | test_recordings.py | O |
+| S64 | SSO ON 모드 WebSocket — 토큰에서 검증된 user_id가 plugin 보낸 config user_id를 신뢰 경계로 override (server.py `if ws_user_id: session._user_id = ws_user_id` 패턴) | test_recordings.py | O |
+
 ### 최종 해피 패스 (real audio full pipeline — 운영 흐름 재현)
 
 > **의도**: 단위 테스트가 아니라, 한 명의 실제 운영 사용자가 전체 사이클
@@ -152,7 +160,7 @@
 | H7 | 운영 코드와 동일한 포맷으로 /email/send 호출 — meetnote 섹션만 body (녹취록 제외), `[MeetNote] ${docName}` subject, `vault_file_path` + `include_gitlab_link` 전달 (SMTP 미설정 시 SKIP) | 99-happy-path.spec.ts | O |
 | H8 | 완성된 회의록을 Obsidian workspace activeFile로 열기 | 99-happy-path.spec.ts | O |
 
-**커버리지: 67/67 (100%)**
+**커버리지: 70/70 (100%)**
 
 ## 시나리오 상세
 

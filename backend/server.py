@@ -685,24 +685,38 @@ def _aggregate_recordings_by_document(
     return results
 
 
+def _effective_user_id(request: Request, query_user_id: str) -> str:
+    """[TASK-014] SSO ON 모드에서는 SSO 미들웨어가 토큰에서 추출한 user_id를
+    신뢰 경계로 강제 (query param 무시). SSO OFF 모드는 기존대로 query param 그대로.
+
+    Why: client(plugin)가 보낸 user_id를 그대로 신뢰하면 SSO 인증 효과가 무효화된다.
+    REC-80(인증)과 TASK-014(격리)이 함께 동작해야 진짜 다중 사용자 격리.
+    """
+    if _app_config.sso.enabled:
+        return getattr(request.state, "user_id", "") or ""
+    return query_user_id
+
+
 @app.get("/recordings/pending")
-async def get_pending_recordings(user_id: str = ""):
+async def get_pending_recordings(request: Request, user_id: str = ""):
     """List WAV recordings that haven't been processed yet (document-level 집계)."""
     recordings_dir = Path(_app_config.recordings_path)
     if not recordings_dir.exists():
         return {"recordings": []}
-    all_recs = _aggregate_recordings_by_document(recordings_dir, user_id)
+    effective_uid = _effective_user_id(request, user_id)
+    all_recs = _aggregate_recordings_by_document(recordings_dir, effective_uid)
     pending = [r for r in all_recs if not r["processed"]]
     return {"recordings": pending}
 
 
 @app.get("/recordings/all")
-async def get_all_recordings(user_id: str = ""):
+async def get_all_recordings(request: Request, user_id: str = ""):
     """List all recordings with their processing status (document-level 집계)."""
     recordings_dir = Path(_app_config.recordings_path)
     if not recordings_dir.exists():
         return {"recordings": []}
-    return {"recordings": _aggregate_recordings_by_document(recordings_dir, user_id)}
+    effective_uid = _effective_user_id(request, user_id)
+    return {"recordings": _aggregate_recordings_by_document(recordings_dir, effective_uid)}
 
 
 def _validate_recording_path(wav_path: str) -> Path:

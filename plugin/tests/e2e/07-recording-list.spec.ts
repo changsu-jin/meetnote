@@ -16,6 +16,7 @@ import {
 	connectObsidian,
 	openSidePanel,
 	waitForPanel,
+	getTestAuthHeaders,
 	type ObsidianInstance,
 } from "../helpers/obsidian";
 
@@ -269,7 +270,11 @@ test("S36: 12개 완료 회의가 모두 표시된다 (10개 cap 해제)", async
 });
 
 // ── S37 ─────────────────────────────────────────────────────────────────
+// [TASK-014] SSO ON 모드에서는 backend가 토큰 user_id로 강제 격리하므로
+// `/recordings/all` (user_id 없음) 호출에도 본인 회의만 반환됨.
+// 즉 hidden = 0이 항상이라 배너 안 뜸. SSO ON UX는 별도 작업(TASK-013)으로 분리.
 test("S37: 다른 발신자 이메일 회의가 있으면 안내 배너가 표시된다", async () => {
+	test.skip(process.env.MEETNOTE_TEST_SSO === "1", "S37은 SSO OFF 모드 한정 (TASK-014 격리로 SSO ON에서는 무의미)");
 	writeFixture({ id: "s37mine", documentName: "S37 내 회의", userId: TEST_EMAIL });
 	writeFixture({ id: "s37other", documentName: "S37 다른사람 회의", userId: "other@example.com" });
 	await rerender(obsidian.window);
@@ -335,17 +340,21 @@ test("S41: 이어 녹음 항목 삭제 시 companion WAV도 함께 삭제", asyn
 	expect(fs.existsSync(f2.wav)).toBe(true);
 
 	// 서버 API로 삭제 (사이드패널의 삭제 버튼이 호출하는 것과 동일한 경로)
-	await obsidian.window.evaluate(async (wavPath: string) => {
-		const plugin = (window as any).app.plugins.plugins["meetnote"];
-		const baseUrl = plugin.settings.serverUrl
-			.replace(/^ws(s?):\/\//, "http$1://")
-			.replace(/\/ws\/?$/, "").replace(/\/$/, "");
-		await fetch(`${baseUrl}/recordings/delete`, {
-			method: "POST",
-			headers: { "Content-Type": "application/json" },
-			body: JSON.stringify({ wav_path: wavPath }),
-		});
-	}, f1.wav);
+	// SSO ON 모드에서는 middleware가 token 없는 요청을 401 거부하므로 Bearer 헤더 첨부.
+	await obsidian.window.evaluate(
+		async ({ wavPath, authHeaders }: { wavPath: string; authHeaders: Record<string, string> }) => {
+			const plugin = (window as any).app.plugins.plugins["meetnote"];
+			const baseUrl = plugin.settings.serverUrl
+				.replace(/^ws(s?):\/\//, "http$1://")
+				.replace(/\/ws\/?$/, "").replace(/\/$/, "");
+			await fetch(`${baseUrl}/recordings/delete`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json", ...authHeaders },
+				body: JSON.stringify({ wav_path: wavPath }),
+			});
+		},
+		{ wavPath: f1.wav, authHeaders: getTestAuthHeaders() },
+	);
 
 	// cascade: 두 WAV 모두 삭제됐어야 함
 	expect(fs.existsSync(f1.wav)).toBe(false);
