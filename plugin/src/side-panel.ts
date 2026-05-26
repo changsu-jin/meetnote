@@ -1284,15 +1284,27 @@ export class MeetNoteSidePanel extends ItemView {
 		try {
 			await this.app.vault.process(file as TFile, (content) => {
 				let updated = content;
-				for (const { currentName, nameInput } of speakerInputs) {
-					const newName = nameInput.value.trim();
-					if (!newName || newName === currentName) continue;
-					// currentName이 "화자N"이면: 문서에서 해당 패턴 전체 치환
-					// currentName이 실명이면: 실명 → 새 실명 치환 (reassign 케이스)
-					const escaped = currentName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-					// 화자N(?!\\d) — 화자10이 화자1 매칭에 걸리지 않도록
+				// [TASK-018] vault MD에 박힐 수 있는 모든 라벨 표기를 cover한다.
+				// backend는 매칭 안 됐을 때 segments.speaker를 "화자1/화자2" 한국어 라벨로
+				// 부여(server.py:1122)하고 plugin은 lastMeeting.speaker_map 기반 currentName
+				// ("화자N" 또는 실명)을 사용해왔다. 단 둘 사이 label 정렬 차이나 backend
+				// 비매칭 결과 재진입 등으로 vault MD에 currentName과 다른 표기(예: raw
+				// SPEAKER_NN 또는 인덱스 다른 화자N)가 박혀 있으면 단일 표기 매칭이 누락.
+				// 모든 가능 표기를 newName으로 일괄 치환해 vault MD 라벨 단일화.
+				const labelToName = new Map<string, string>();
+				speakerInputs.forEach((s, idx) => {
+					const newName = s.nameInput.value.trim();
+					if (!newName) return;
+					labelToName.set(`화자${idx + 1}`, newName);  // 한국어 인덱스 라벨
+					labelToName.set(s.label, newName);            // backend raw 라벨 (SPEAKER_NN)
+					labelToName.set(s.currentName, newName);      // panel render 시점 표기
+				});
+				for (const [pat, name] of labelToName) {
+					if (pat === name) continue;
+					const escaped = pat.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+					// negative lookahead on digits — "화자1"이 "화자10/11" 매칭 방지
 					const re = new RegExp(escaped + "(?!\\d)", "g");
-					updated = updated.replace(re, newName);
+					updated = updated.replace(re, name);
 				}
 				return updated;
 			});

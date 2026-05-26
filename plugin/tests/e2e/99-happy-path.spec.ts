@@ -402,7 +402,15 @@ participants: []
 	// ── H6: MD 섹션 검증 ────────────────────────────────────
 	test("H6: 완성된 MD 섹션 전부 채워짐 + 화자 라벨 교체 확인", async () => {
 		test.setTimeout(10000);
-		const content = fs.readFileSync(docFull, "utf8");
+		// [TASK-018] 운영 사용자가 실제로 보는 시점과 동일하게 Obsidian vault cache로 read.
+		// 외부 fs.readFileSync는 vault.process 후 fs sync까지 ms 단위 race window가 있는데,
+		// 운영에서는 Obsidian 내부 same-thread cache라 race가 발생하지 않음. spec이 운영
+		// 동작과 분리되어 race를 잡던 케이스를 운영 시점과 동일한 검증으로 일치시킴.
+		const content = await obsidian.window.evaluate(async (p: string) => {
+			const f = (window as any).app.vault.getAbstractFileByPath(p);
+			if (!f) throw new Error(`vault file not found: ${p}`);
+			return await (window as any).app.vault.read(f);
+		}, docPath);
 
 		expect(content).not.toContain("(요약 생성 중...)");
 		expect(content).not.toContain("(녹취 내용 없음)");

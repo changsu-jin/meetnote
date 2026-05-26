@@ -60,7 +60,7 @@ const SUMMARY_PROMPT = `\
 # 엄격한 규칙
 
 - 녹취록에 명시된 내용만 사용. 추측/상상 금지.
-- 화자 이름은 녹취록에 나온 그대로 사용.
+- **화자 이름은 입력 transcript의 \`[이름]\` 부분을 그대로 사용**. "화자1", "화자2" 같은 일반화된 라벨로 바꾸지 마세요. 입력에 \`[홍길동]\`이라고 있으면 출력에도 "홍길동"이라고 쓰세요 — 절대 "화자1"로 바꾸지 마세요.
 - 긴 회의를 한두 줄로 뭉뚱그리는 것은 실패한 요약입니다.
 - 중복된 bullet 금지 — 같은 주제는 하나의 bullet에 통합.
 - 마크다운만 출력. 머리말/꼬리말/설명 금지.
@@ -335,6 +335,16 @@ export async function summarize(segments: FinalSegment[]): Promise<SummaryResult
 
 	const prompt = buildPrompt(transcript);
 
+	// [TASK-018 진단] file에 prompt + Claude 출력 append — plugin context console은 obsidian devtools라 외부에서 못 잡음.
+	try {
+		const _fs = require("fs");
+		const ts = new Date().toISOString();
+		_fs.appendFileSync(
+			"/tmp/task018-summarizer.log",
+			`\n===== ${ts} =====\n[SEGMENTS speakers] ${[...new Set(segments.map(s => s.speaker))].join(" / ")}\n[PROMPT transcript 첫 500자]\n${transcript.slice(0, 500)}\n`,
+		);
+	} catch { /* ignore */ }
+
 	return new Promise((resolve) => {
 		try {
 			const { execFile } = require("child_process");
@@ -361,6 +371,13 @@ export async function summarize(segments: FinalSegment[]): Promise<SummaryResult
 
 					const output = stdout.trim();
 					if (output) {
+						try {
+							const _fs2 = require("fs");
+							_fs2.appendFileSync(
+								"/tmp/task018-summarizer.log",
+								`[OUTPUT Claude 첫 500자]\n${output.slice(0, 500)}\n`,
+							);
+						} catch { /* ignore */ }
 						console.log(`[Summarizer] Summary generated via Claude CLI (${output.length} chars).`);
 						resolve({ success: true, summary: output, engine: "claude" });
 					} else {

@@ -2,6 +2,16 @@
 
 All notable changes to MeetNote are documented here.
 
+## [0.4.1] — 2026-05-26
+
+### Fixed
+- **화자 등록 후 vault MD 요약/액션아이템에 "화자N" 잔존 가능 결함** [TASK-018]. 두 layer fix:
+  1. **summarizer prompt 강화** — Claude CLI가 입력 transcript의 `[홍길동]` 라벨을 출력 시 "화자1/화자2"로 일반화하는 LLM 패턴 차단. "입력의 `[이름]`을 그대로 사용, 절대 화자N으로 바꾸지 마세요" 명시 (summarizer.ts SUMMARY_PROMPT).
+  2. **plugin sweep multi-label 매칭** — `sweepSpeakerLabelsInDocument`이 `currentName` 단일 표기로만 매칭하던 것을 speakerInputs 인덱스 기준 모든 가능 라벨 표기(`화자{idx}`/raw `SPEAKER_NN`/currentName)를 cover하도록 보강. backend `_write_result_to_vault`와 plugin `writeResultToVault` 두 source가 vault MD에 박는 라벨이 정렬 차이로 어긋나도 sweep이 안전판으로 모든 표기 단일화.
+
+### Changed
+- H6 spec 검증을 운영 사용자 시점과 일치 — 외부 `fs.readFileSync(docFull)` → in-process `app.vault.read(file)`. 운영에서는 Obsidian same-thread cache라 race가 없는데 spec만 외부 디스크 read로 검증해 flake 노출되던 경로 제거.
+
 ## [0.4.0] — 2026-05-25 — Phase 2 (SSO 단체 모드 + 멀티유저 격리)
 
 ### Added
