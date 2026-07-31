@@ -335,16 +335,6 @@ export async function summarize(segments: FinalSegment[]): Promise<SummaryResult
 
 	const prompt = buildPrompt(transcript);
 
-	// [TASK-018 진단] file에 prompt + Claude 출력 append — plugin context console은 obsidian devtools라 외부에서 못 잡음.
-	try {
-		const _fs = require("fs");
-		const ts = new Date().toISOString();
-		_fs.appendFileSync(
-			"/tmp/task018-summarizer.log",
-			`\n===== ${ts} =====\n[SEGMENTS speakers] ${[...new Set(segments.map(s => s.speaker))].join(" / ")}\n[PROMPT transcript 첫 500자]\n${transcript.slice(0, 500)}\n`,
-		);
-	} catch { /* ignore */ }
-
 	return new Promise((resolve) => {
 		try {
 			const { execFile } = require("child_process");
@@ -371,13 +361,6 @@ export async function summarize(segments: FinalSegment[]): Promise<SummaryResult
 
 					const output = stdout.trim();
 					if (output) {
-						try {
-							const _fs2 = require("fs");
-							_fs2.appendFileSync(
-								"/tmp/task018-summarizer.log",
-								`[OUTPUT Claude 첫 500자]\n${output.slice(0, 500)}\n`,
-							);
-						} catch { /* ignore */ }
 						console.log(`[Summarizer] Summary generated via Claude CLI (${output.length} chars).`);
 						resolve({ success: true, summary: output, engine: "claude" });
 					} else {

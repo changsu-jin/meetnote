@@ -1144,7 +1144,7 @@ var SUMMARY_PROMPT = `\uB2F9\uC2E0\uC740 \uD68C\uC758\uB85D \uC694\uC57D \uC804\
 # \uC5C4\uACA9\uD55C \uADDC\uCE59
 
 - \uB179\uCDE8\uB85D\uC5D0 \uBA85\uC2DC\uB41C \uB0B4\uC6A9\uB9CC \uC0AC\uC6A9. \uCD94\uCE21/\uC0C1\uC0C1 \uAE08\uC9C0.
-- \uD654\uC790 \uC774\uB984\uC740 \uB179\uCDE8\uB85D\uC5D0 \uB098\uC628 \uADF8\uB300\uB85C \uC0AC\uC6A9.
+- **\uD654\uC790 \uC774\uB984\uC740 \uC785\uB825 transcript\uC758 \`[\uC774\uB984]\` \uBD80\uBD84\uC744 \uADF8\uB300\uB85C \uC0AC\uC6A9**. "\uD654\uC7901", "\uD654\uC7902" \uAC19\uC740 \uC77C\uBC18\uD654\uB41C \uB77C\uBCA8\uB85C \uBC14\uAFB8\uC9C0 \uB9C8\uC138\uC694. \uC785\uB825\uC5D0 \`[\uD64D\uAE38\uB3D9]\`\uC774\uB77C\uACE0 \uC788\uC73C\uBA74 \uCD9C\uB825\uC5D0\uB3C4 "\uD64D\uAE38\uB3D9"\uC774\uB77C\uACE0 \uC4F0\uC138\uC694 \u2014 \uC808\uB300 "\uD654\uC7901"\uB85C \uBC14\uAFB8\uC9C0 \uB9C8\uC138\uC694.
 - \uAE34 \uD68C\uC758\uB97C \uD55C\uB450 \uC904\uB85C \uBB49\uB6B1\uADF8\uB9AC\uB294 \uAC83\uC740 \uC2E4\uD328\uD55C \uC694\uC57D\uC785\uB2C8\uB2E4.
 - \uC911\uBCF5\uB41C bullet \uAE08\uC9C0 \u2014 \uAC19\uC740 \uC8FC\uC81C\uB294 \uD558\uB098\uC758 bullet\uC5D0 \uD1B5\uD569.
 - \uB9C8\uD06C\uB2E4\uC6B4\uB9CC \uCD9C\uB825. \uBA38\uB9AC\uB9D0/\uAF2C\uB9AC\uB9D0/\uC124\uBA85 \uAE08\uC9C0.
@@ -2448,12 +2448,19 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
     try {
       await this.app.vault.process(file, (content) => {
         let updated = content;
-        for (const { currentName, nameInput } of speakerInputs) {
-          const newName = nameInput.value.trim();
-          if (!newName || newName === currentName) continue;
-          const escaped = currentName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const labelToName = /* @__PURE__ */ new Map();
+        speakerInputs.forEach((s, idx) => {
+          const newName = s.nameInput.value.trim();
+          if (!newName) return;
+          labelToName.set(`\uD654\uC790${idx + 1}`, newName);
+          labelToName.set(s.label, newName);
+          labelToName.set(s.currentName, newName);
+        });
+        for (const [pat, name] of labelToName) {
+          if (pat === name) continue;
+          const escaped = pat.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
           const re = new RegExp(escaped + "(?!\\d)", "g");
-          updated = updated.replace(re, newName);
+          updated = updated.replace(re, name);
         }
         return updated;
       });
@@ -2685,8 +2692,15 @@ var SSOAuth = class {
     this.ssoEnabledInflight = (async () => {
       try {
         const baseUrl = this.getHttpBaseUrl();
-        const resp = await fetch(`${baseUrl}/auth/login-url`);
-        const enabled = resp.status === 501 ? false : resp.ok;
+        const statusResp = await fetch(`${baseUrl}/auth/status`);
+        let enabled;
+        if (statusResp.ok) {
+          const data = await statusResp.json();
+          enabled = data?.sso_enabled === true;
+        } else {
+          const resp = await fetch(`${baseUrl}/auth/login-url`);
+          enabled = resp.status === 501 ? false : resp.ok;
+        }
         this.ssoEnabledCache = enabled;
         return enabled;
       } catch {

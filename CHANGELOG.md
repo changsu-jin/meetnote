@@ -4,6 +4,9 @@ All notable changes to MeetNote are documented here.
 
 ## [0.4.1] — 2026-05-26
 
+### Added
+- **`GET /auth/status`** — SSO 활성 여부 탐침. 단독·단체 모드 모두 `200 {"ok":true,"sso_enabled":bool}` [TASK-019]. 플러그인이 기동 시 이걸로 모드를 판별한다. 기존 `/auth/login-url` 501 판별의 두 문제를 없앰: (1) 정상 단독 모드인데 브라우저 콘솔에 `501 (Not Implemented)` 이 빨간 에러로 찍혀 고장으로 오인됨, (2) 탐침 호출마다 CSRF state 가 서버 `_pending_tokens` 대기열에 쌓임. `/auth/login-url` 의 501 응답은 구버전 플러그인 호환을 위해 유지하고, 구버전 서버(`/auth/status` 404)를 만난 신버전 플러그인은 옛 판별로 자동 폴백한다.
+
 ### Fixed
 - **화자 등록 후 vault MD 요약/액션아이템에 "화자N" 잔존 가능 결함** [TASK-018]. 두 layer fix:
   1. **summarizer prompt 강화** — Claude CLI가 입력 transcript의 `[홍길동]` 라벨을 출력 시 "화자1/화자2"로 일반화하는 LLM 패턴 차단. "입력의 `[이름]`을 그대로 사용, 절대 화자N으로 바꾸지 마세요" 명시 (summarizer.ts SUMMARY_PROMPT).

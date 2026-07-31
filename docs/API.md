@@ -150,6 +150,26 @@ WebSocket은 **두 가지 메시지 타입**을 수신합니다:
 | POST | `/stop` | HTTP 녹음 중지 (WebSocket fallback) |
 | POST | `/shutdown` | 서버 종료 |
 
+### 인증 (SSO)
+
+| Method | Path | 설명 |
+|--------|------|------|
+| GET | `/auth/status` | SSO 활성 여부 탐침 — 두 모드 모두 200 (인증 불필요) |
+| GET | `/auth/login-url` | SSO authorize URL 발급. 단독 모드면 501 (구버전 플러그인 호환용) |
+| GET | `/auth/callback` | SSO 서버가 authorization code 를 돌려주는 콜백 |
+| GET | `/auth/token` | 플러그인이 세션 토큰을 폴링 |
+| POST | `/auth/logout` | 세션 종료 |
+
+플러그인은 기동 시 `/auth/status` 로 모드를 판별한다.
+
+```json
+{"ok": true, "sso_enabled": false}
+```
+
+> `/auth/login-url` 을 탐침으로 쓰지 않는다 — 501 이 브라우저 콘솔에 에러로 찍히고,
+> 호출마다 CSRF state 가 서버 대기열에 쌓인다. 구버전 서버(`/auth/status` 404)를
+> 만나면 플러그인이 자동으로 옛 501 판별로 폴백한다.
+
 ### 녹음 처리
 
 | Method | Path | 설명 |

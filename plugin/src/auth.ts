@@ -34,8 +34,17 @@ export class SSOAuth {
 		this.ssoEnabledInflight = (async () => {
 			try {
 				const baseUrl = this.getHttpBaseUrl();
-				const resp = await fetch(`${baseUrl}/auth/login-url`);
-				const enabled = resp.status === 501 ? false : resp.ok;
+				// /auth/status 는 단독 모드에서도 200 을 준다 (콘솔에 에러로 안 찍힘).
+				// 구버전 서버엔 없으므로(404) /auth/login-url 501 판별로 폴백.
+				const statusResp = await fetch(`${baseUrl}/auth/status`);
+				let enabled: boolean;
+				if (statusResp.ok) {
+					const data = await statusResp.json();
+					enabled = data?.sso_enabled === true;
+				} else {
+					const resp = await fetch(`${baseUrl}/auth/login-url`);
+					enabled = resp.status === 501 ? false : resp.ok;
+				}
 				this.ssoEnabledCache = enabled;
 				return enabled;
 			} catch {

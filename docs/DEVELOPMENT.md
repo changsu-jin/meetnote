@@ -71,8 +71,8 @@ HF_TOKEN=hf_xxxxxxxxxxxxxxxxxx
 
 ### 운영 vault
 
-본인 일상 노트 vault. 위치 자유. CLAUDE.md에 등록된 기본값은
-`~/Works/management`이지만 어디든 OK.
+본인 일상 노트 vault. 위치 자유. 2026-07-31 현재 운영 vault 는 `~/Works/MeOps`
+(회의록 `review/meetnote`, 참석자 `review/user`).
 
 ### 테스트 vault
 
@@ -161,7 +161,7 @@ Metal command buffer 충돌(`AGXG14XFamilyCommandBuffer ... failed assertion`)�
 
 ```bash
 # run-tests.sh가 자동 적용
-WHISPER_DEVICE=cpu DIARIZATION_DEVICE=cpu PYTORCH_ENABLE_MPS_FALLBACK=1 python server.py --port 8766
+WHISPER_DEVICE=cpu DIARIZATION_DEVICE=cpu PYTORCH_ENABLE_MPS_FALLBACK=1 SERVER_PORT=8766 python server.py
 ```
 
 처리 속도는 GPU 대비 약 1.5~3배 느려지지만(Happy Path: ~50초 → ~70초),

@@ -34,6 +34,23 @@ def _cleanup_expired():
         del _pending_tokens[k]
 
 
+@router.get("/status")
+async def get_auth_status():
+    """SSO 활성 여부 탐침 — 단독/단체 모드 모두 200.
+
+    플러그인은 기동 시 이걸로 모드를 판별한다. 과거에는 /login-url 의 501 응답으로
+    판별했는데 두 가지 문제가 있었다:
+      1. 브라우저 콘솔이 501 을 빨간 에러로 찍어, 정상 단독 모드가 고장으로 보였다.
+      2. /login-url 은 호출될 때마다 CSRF state 를 _pending_tokens 에 넣는다 —
+         단순 탐침이 인증 대기열을 오염시켰다.
+    구버전 플러그인 호환을 위해 /login-url 의 501 응답은 그대로 유지한다.
+    """
+    from routers.shared import get_state
+
+    app_state = get_state()
+    return {"ok": True, "sso_enabled": bool(app_state.sso_client)}
+
+
 @router.get("/login-url")
 async def get_login_url(request: Request):
     """Generate SSO authorize URL with CSRF state parameter."""

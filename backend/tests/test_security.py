@@ -1,15 +1,26 @@
 """Tests for security: path traversal, API key auth, corrupt data handling."""
 
 import json
-import os
 from pathlib import Path
 
 import pytest
 
 # SSO ON 모드(SSO_CLIENT_ID 설정)에선 server.py가 APIKeyMiddleware 대신
 # SSOAuthMiddleware를 등록하므로 APIKey 관련 테스트는 의미가 없어 skip.
+def _sso_configured() -> bool:
+    """SSO 설정 여부를 실제 로드되는 설정으로 판정.
+
+    셸 환경변수만 보면 `backend/.env` 에만 SSO 가 있는 환경에서 skip 이 걸리지 않아
+    (앱은 SSO 모드인데 APIKey 테스트가 도는) 거짓 실패가 난다. load_config() 는
+    .env 를 로드하므로 앱이 실제로 고르는 미들웨어와 같은 신호를 본다.
+    """
+    from config_env import load_config
+
+    return bool(load_config().sso.client_id)
+
+
 SKIP_IF_SSO = pytest.mark.skipif(
-    bool(os.environ.get("SSO_CLIENT_ID")),
+    _sso_configured(),
     reason="APIKey middleware not installed in SSO mode",
 )
 

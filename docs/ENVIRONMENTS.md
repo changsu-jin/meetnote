@@ -11,11 +11,11 @@
 | 호스트 | mac (Apple Silicon) | mac | mac | gpu.dev (1.215.235.250) |
 | **backend port (호스트 시점)** | `localhost:8765` | `localhost:8766` | `localhost:8766` ⚠️ 개발과 공유 | `localhost:18765` (ssh tunnel → gpu.dev:8765) |
 | backend device | mps (Apple Silicon) | cpu (강제) | cpu (강제) | cpu (CUDA 호환성 깨짐 [TASK-012], 향후 cuda) |
-| backend source | `~/Works/github.com/changsu-jin/meetnote/backend` (master) | `~/Works/github.com/changsu-jin/meetnote-dev/backend` (phase2/auth) | 개발과 동일 (`meetnote-dev`) | gpu.dev `~/works/meetnote-phase2/meetnote/backend` (phase2/auth clone) |
+| backend source | `~/Works/github.com/changsu-jin/meetnote/backend` (master) | `~/Works/github.com/changsu-jin/meetnote-dev/backend` (작업 브랜치 — 2026-07-31 현재 `feat/auth-status`) | 개발과 동일 (`meetnote-dev`) | gpu.dev `~/works/meetnote-phase2/meetnote/backend` (phase2/auth clone) |
 | backend data dir | `meetnote/backend/data/` | `meetnote-dev/backend/data/` | 개발과 동일 ⚠️ | gpu.dev `~/works/meetnote-phase2/data/` |
-| backend 실행 | 사용자 직접 (CLI 또는 LaunchAgent) | 사용자 직접 (`python server.py --port 8766`) | dev backend 그대로 사용 | gpu.dev `docker compose up -d` (meetnote+purpleauth+redis) |
-| SSO 모드 | OFF (단독) | OFF (default) 또는 ON (`MEETNOTE_TEST_SSO=1`) | OFF (default) 또는 ON (`MEETNOTE_TEST_SSO=1`) | **ON** (PurpleAuth gpu.dev) |
-| vault 경로 | `~/Works/management` | `~/Works/data/obsidian-vault/test` | 개발과 동일 ⚠️ | `~/Works/data/obsidian-vault/test-gpu` |
+| backend 실행 | 사용자 직접 (CLI 또는 LaunchAgent) | 사용자 직접 (`SERVER_PORT=8766 venv/bin/python server.py`) | dev backend 그대로 사용 | gpu.dev `docker compose up -d` (meetnote+purpleauth+redis) |
+| SSO 모드 | OFF (단독) | 수동 기동 시 `backend/.env` 를 따름 (현재 **ON**) · `run-tests.sh` 는 OFF default, `MEETNOTE_TEST_SSO=1` 이면 ON | 개발과 동일 | **ON** (PurpleAuth gpu.dev) |
+| vault 경로 | `~/Works/MeOps` (회의록 `review/meetnote`, 참석자 `review/user`) | `~/Works/data/obsidian-vault/test` | 개발과 동일 ⚠️ | `~/Works/data/obsidian-vault/test-gpu` |
 | Obsidian instance | main (`~/Library/Application Support/obsidian`) | test (`~/.meetnote-test-obsidian`, CDP `9222`) | 개발과 동일 ⚠️ | main에 vault 추가 (multi-vault) |
 | plugin serverUrl | `ws://localhost:8765/ws` | `ws://localhost:8766/ws` | `ws://localhost:8766/ws` | `ws://localhost:18765/ws` (ssh tunnel) |
 
@@ -29,7 +29,7 @@
 | backend port | 8765/8766/18765 (포트별로 다른 backend 인스턴스) |
 | backend source | 별도 git 디렉토리 (`meetnote` vs `meetnote-dev`) |
 | backend data | 각 backend source 안 `data/` (recordings, speakers.json 등) |
-| vault | 다른 경로 (`management`, `test`, `test-gpu`) |
+| vault | 다른 경로 (`MeOps`, `test`, `test-gpu`) |
 | Obsidian instance | `--user-data-dir` 분리 (main vs `~/.meetnote-test-obsidian`) |
 | Obsidian CDP | E2E 전용 9222 포트 (test instance만 노출) |
 | Plugin 동작 충돌 | [ADR-008](../.internal/decisions/ADR-008-direct-plugin-method-calls.md) — multi-vault 동시 사용 시 plugin 인스턴스 메서드 직접 호출로 dispatch 격리 |
@@ -57,7 +57,7 @@
 | 환경 | 시작 | 종료 |
 |------|-----|------|
 | 운영 backend | 사용자가 직접 (master 소스에서 `python server.py`) | 사용자 직접 |
-| 개발 backend | `cd backend && venv/bin/python server.py --port 8766` | `kill $(lsof -ti:8766)` |
+| 개발 backend | `cd backend && SERVER_PORT=8766 venv/bin/python server.py` | `kill $(lsof -ti:8766)` |
 | E2E 풀 스위트 | `bash run-tests.sh` (사용자 동의 후 — 룰 13) | 스크립트 자동 종료 |
 | GPU 테스트 backend | `ssh gpu.dev 'cd ~/works/meetnote-phase2 && docker compose up -d'` | `ssh gpu.dev 'cd ~/works/meetnote-phase2 && docker compose down'` |
 | GPU ssh tunnel | `ssh -L 9000:localhost:9000 -L 18765:localhost:8765 gpu.dev -N -f` | `pkill -f "ssh.*-L 9000"` |
