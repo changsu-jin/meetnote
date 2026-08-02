@@ -93,9 +93,70 @@ export class MeetNoteSidePanel extends ItemView {
 		if (this.rendering) return;
 		this.rendering = true;
 		try {
+		const drafts = this.captureInputDrafts();
 		await this._doRender();
+		this.restoreInputDrafts(drafts);
 		} finally {
 		this.rendering = false;
+		}
+	}
+
+	/**
+	 * [TASK-020] _doRender()는 container.empty()로 패널을 통째로 새로 그린다.
+	 * 그래서 사용자가 참석자 이름을 타이핑하는 도중 WebSocket 이벤트나 progress
+	 * poller가 render()를 부르면 입력값이 소리 없이 사라졌다. (해피패스 H5가
+	 * 간헐 실패한 원인 — 값을 채우고 "추가"를 누르는 사이 재렌더가 끼면 빈
+	 * 이름으로 조기 return.)
+	 *
+	 * 키는 placeholder + 같은 placeholder 안에서의 순번. DOM 재생성 후에도
+	 * 폼 구조가 같으면 같은 키가 나온다.
+	 */
+	private inputDraftKey(el: HTMLInputElement, seen: Map<string, number>): string {
+		const ph = el.placeholder || "";
+		const n = seen.get(ph) ?? 0;
+		seen.set(ph, n + 1);
+		return `${ph}#${n}`;
+	}
+
+	private captureInputDrafts(): { values: Map<string, string>; focusedKey: string | null; selectionStart: number | null } {
+		const values = new Map<string, string>();
+		let focusedKey: string | null = null;
+		let selectionStart: number | null = null;
+		const seen = new Map<string, number>();
+		const inputs = Array.from(
+			this.containerEl.querySelectorAll<HTMLInputElement>("input.meetnote-speaker-input"),
+		);
+		for (const el of inputs) {
+			const key = this.inputDraftKey(el, seen);
+			if (el.value) values.set(key, el.value);
+			if (el === document.activeElement) {
+				focusedKey = key;
+				selectionStart = el.selectionStart;
+			}
+		}
+		return { values, focusedKey, selectionStart };
+	}
+
+	private restoreInputDrafts(drafts: { values: Map<string, string>; focusedKey: string | null; selectionStart: number | null }): void {
+		if (drafts.values.size === 0 && !drafts.focusedKey) return;
+		const seen = new Map<string, number>();
+		const inputs = Array.from(
+			this.containerEl.querySelectorAll<HTMLInputElement>("input.meetnote-speaker-input"),
+		);
+		for (const el of inputs) {
+			const key = this.inputDraftKey(el, seen);
+			const draft = drafts.values.get(key);
+			// 편집 중이던(포커스) 칸은 사용자 의도가 최신이므로 무조건 복원.
+			// 나머지는 새로 그려진 칸이 비어 있을 때만 — 서버가 갱신한 값을
+			// 옛 입력으로 덮지 않기 위해서다 (화자 등록 직후 이름 되돌림 방지).
+			if (draft === undefined) continue;
+			if (key === drafts.focusedKey || !el.value) el.value = draft;
+			if (key === drafts.focusedKey) {
+				el.focus();
+				if (drafts.selectionStart !== null) {
+					try { el.setSelectionRange(drafts.selectionStart, drafts.selectionStart); } catch { /* type이 지원 안 하면 무시 */ }
+				}
+			}
 		}
 	}
 

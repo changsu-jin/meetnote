@@ -70,6 +70,7 @@ Obsidian → BRAT 플러그인 → `changsu-jin/meetnote` 추가
 | [운영 가이드](docs/OPERATIONS.md) | CLI 도구, 마이그레이션, 서버 통합 |
 | [API 참조](docs/API.md) | WebSocket / HTTP 엔드포인트 |
 | [아키텍처](docs/ARCHITECTURE.md) | 시스템 구성, 데이터 흐름 |
+| [개발 라이프사이클](docs/LIFECYCLE.md) | 코드 수정 → 검증 → 커밋 → master → 운영 pull → 재기동 → 태그 |
 | [문제 해결](docs/TROUBLESHOOTING.md) | FAQ, 에러 대응 |
 
 ## 플랫폼 지원

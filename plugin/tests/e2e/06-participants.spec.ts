@@ -183,3 +183,43 @@ test("이메일 전송 시 참석자 미선택이면 안내", async () => {
 	const panelTitle = obsidian.window.locator(".meetnote-panel-title");
 	await expect(panelTitle).toBeVisible();
 });
+
+// S68: 재렌더가 입력 중인 참석자 폼 값을 날리지 않는다 (TASK-020)
+// _doRender()는 container.empty()로 패널을 새로 그린다. 타이핑 도중 WebSocket
+// 이벤트나 progress poller가 render()를 부르면 값이 사라지던 결함의 회귀 차단.
+test("입력 중 재렌더돼도 수동 참석자 폼 값이 보존됨", async () => {
+	const manualSection = obsidian.window.locator('.meetnote-subsection:has-text("수동 추가")');
+	if (!(await manualSection.isVisible().catch(() => false))) {
+		test.skip(true, "수동 추가 섹션 없음");
+		return;
+	}
+
+	const addBtn = obsidian.window
+		.locator('.meetnote-batch-btn:has-text("추가")')
+		.filter({ hasNotText: "음성 참석자" })
+		.first();
+	const rowInputs = addBtn.locator("xpath=..").locator(".meetnote-speaker-input");
+	await rowInputs.nth(0).fill("재렌더테스트");
+	await rowInputs.nth(1).fill("rerender@example.com");
+
+	// 서버 이벤트로 인한 재렌더를 강제 재현
+	await obsidian.window.evaluate(async () => {
+		const leaves = (window as any).app.workspace.getLeavesOfType("meetnote-side-panel");
+		await leaves[0]?.view?.render();
+	});
+	await obsidian.window.waitForTimeout(500);
+
+	// 재렌더 후 새 DOM에서도 값이 살아있어야 한다
+	const after = obsidian.window
+		.locator('.meetnote-batch-btn:has-text("추가")')
+		.filter({ hasNotText: "음성 참석자" })
+		.first()
+		.locator("xpath=..")
+		.locator(".meetnote-speaker-input");
+	await expect(after.nth(0)).toHaveValue("재렌더테스트");
+	await expect(after.nth(1)).toHaveValue("rerender@example.com");
+
+	// 정리 — 다음 spec에 값이 새지 않도록
+	await after.nth(0).fill("");
+	await after.nth(1).fill("");
+});
