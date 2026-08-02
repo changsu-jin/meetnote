@@ -1,0 +1,72 @@
+#!/bin/bash
+#
+# MeetNote pre-commit — 변경 범위만 빠르게 검증한다.
+#
+# 게이트 계층 (docs/LIFECYCLE.md):
+#   커밋      = 바뀐 영역만              (이 훅, 0~4분)
+#   push      = 전체 스위트 SSO OFF      (pre-push)
+#   릴리즈(태그) = 두 모드 전부           (pre-push, refs/tags/v*)
+#
+# 왜 나눴나: 예전엔 커밋마다 두 모드 풀 스위트(12~15분)를 돌려서, 문서 한 줄을
+# 고쳐도 12분이 걸리고 무관한 flake가 커밋을 막았다. 검증 강도는 그대로 두고
+# 실행 시점만 뒤로 옮긴 것이다 — master 로 나가기 전 통과 기준은 동일하다.
+#
+
+ROOT="$(git rev-parse --show-toplevel)"
+CHANGED=$(git diff --cached --name-only --diff-filter=ACMR)
+
+if [ -z "$CHANGED" ]; then
+    exit 0
+fi
+
+STAGES=""
+add_stage() {
+    case ",${STAGES}," in
+        *",$1,"*) ;;
+        *) STAGES="${STAGES:+$STAGES,}$1" ;;
+    esac
+}
+
+while IFS= read -r f; do
+    case "$f" in
+        backend/*)
+            add_stage backend
+            ;;
+        plugin/src/*|plugin/tests/*|plugin/package.json|plugin/tsconfig.json|plugin/manifest.json|plugin/styles.css)
+            add_stage build
+            add_stage e2e
+            ;;
+        plugin/main.js)
+            # 빌드 산출물 — 소스가 함께 바뀌었으면 위에서 이미 잡힌다.
+            ;;
+        run-tests.sh|githooks/*)
+            # 테스트 하네스 자체가 바뀌면 실제로 도는지 최소 확인.
+            add_stage backend
+            ;;
+    esac
+done <<< "$CHANGED"
+
+if [ -z "$STAGES" ]; then
+    echo "✓ pre-commit: 코드 변경 없음 (문서·설정만) — 스위트 생략."
+    echo "  전체 검증은 push 시 자동 실행됩니다."
+    exit 0
+fi
+
+echo ""
+echo "=== pre-commit: 변경 범위 검증 (스테이지: ${STAGES}) ==="
+echo "로그: /tmp/run-tests-precommit.log"
+echo ""
+
+MEETNOTE_STAGES="$STAGES" bash "$ROOT/run-tests.sh" 2>&1 | tee /tmp/run-tests-precommit.log
+EXIT=${PIPESTATUS[0]}
+
+if [ $EXIT -ne 0 ]; then
+    echo ""
+    echo "✗ pre-commit 실패 — 커밋 중단. (스테이지: ${STAGES})"
+    echo ""
+    exit 1
+fi
+
+echo ""
+echo "✓ 변경 범위 통과 — 커밋을 진행합니다. (전체 스위트는 push 시)"
+echo ""

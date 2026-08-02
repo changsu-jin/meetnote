@@ -90,6 +90,48 @@ BOLD='\033[1m'
 PASS=0
 FAIL=0
 
+# ── 스테이지 선택 ────────────────────────────────────────────
+# MEETNOTE_STAGES 로 실행할 스테이지만 고른다 (기본: 전부).
+#   MEETNOTE_STAGES=backend            # pytest 만
+#   MEETNOTE_STAGES=build,e2e          # 타입체크·빌드 + Playwright E2E
+# 게이트 계층(docs/LIFECYCLE.md): 커밋=변경 범위만 / push=전체 SSO OFF /
+# 릴리즈(태그)=두 모드 전부. 무거운 해피 패스(real audio)를 매 커밋마다
+# 돌리던 것을 덜어내기 위한 장치다.
+MEETNOTE_STAGES="${MEETNOTE_STAGES:-backend,build,e2e,happy}"
+SKIPPED_STAGES=""
+
+# 스테이지를 건너뛰어도 리포트/최종 exit 판정이 미정의 변수를 참조하지 않도록 초기화.
+HAPPY_EXIT=0
+HAPPY_FAILED=0
+HAPPY_PASSED=0
+HAPPY_DOC_FULL=""
+
+stage_on() {
+    case ",${MEETNOTE_STAGES}," in
+        *",$1,"*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# 어떤 스테이지가 실제로 돌았는지 미리 확정한다. 리포트가 이 플래그를 보고
+# 스킵된 레이어를 SKIP 으로 찍는다 — 안 그러면 /tmp 에 남은 지난 실행 로그를
+# 집계해 "돌지도 않은 레이어가 통과"로 보인다.
+for _s in backend build e2e happy; do
+    if stage_on "$_s"; then
+        eval "RAN_${_s}=1"
+    else
+        eval "RAN_${_s}=0"
+        SKIPPED_STAGES="${SKIPPED_STAGES} ${_s}"
+    fi
+done
+
+# githooks/ 를 훅 경로로 자동 연결 — core.hooksPath 는 로컬 설정이라 clone 해도
+# 따라오지 않는다. 새 맥에서 처음 테스트를 돌리는 순간 훅이 붙게 해 둔다.
+if [ "$(git -C "$ROOT" config core.hooksPath 2>/dev/null)" != "githooks" ] && [ -d "$ROOT/githooks" ]; then
+    git -C "$ROOT" config core.hooksPath githooks
+    echo "✓ git hooks 연결됨 (core.hooksPath=githooks)"
+fi
+
 # ── 구조화된 로그 헬퍼 ───────────────────────────────────────
 # 단계 간 시각적 구분을 명확히 하기 위한 헬퍼.
 BAR="━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
@@ -390,6 +432,7 @@ fi
 banner "테스트 실행"
 
 # ── [1/4] Backend API ────────────────────────────────────────
+if stage_on backend; then
 section "[1/4] Backend API (pytest)"
 cd "$BACKEND"
 source venv/bin/activate
@@ -411,7 +454,10 @@ else
     FAIL=$((FAIL + 1))
 fi
 
+fi
+
 # ── [2/4] TypeScript 빌드 ────────────────────────────────────
+if stage_on build; then
 section "[2/4] TypeScript 타입 체크 + 빌드"
 cd "$PLUGIN"
 
@@ -425,7 +471,10 @@ else
     FAIL=$((FAIL + 1))
 fi
 
+fi
+
 # ── [3/4] Playwright E2E (01~09, happy path 제외) ────────────
+if stage_on e2e; then
 section "[3/4] Playwright E2E 테스트"
 cd "$PLUGIN"
 
@@ -484,7 +533,10 @@ find "$TEST_VAULT" -path "*/meetings/*" -name "*.md" -delete 2>/dev/null
 rmdir "$TEST_VAULT/meetings" 2>/dev/null
 step "E2E 데이터 정리" ok
 
+fi
+
 # ── [4/4] 해피 패스 (Playwright spec) ────────────────────────
+if stage_on happy; then
 section "[4/4] 해피 패스 검증 (real audio, Playwright 구동)"
 cd "$PLUGIN"
 
@@ -525,9 +577,16 @@ if [ -n "$HAPPY_DOC_FULL" ] && [ -f "$HAPPY_DOC_FULL" ]; then
 fi
 
 echo ""
+fi
 
 # ── 결과 리포트 ──────────────────────────────────────────────
 banner "결과 리포트"
+
+# 건너뛴 스테이지는 반드시 드러낸다 — 조용한 축소는 "전부 통과"로 오독된다.
+if [ -n "$SKIPPED_STAGES" ]; then
+    echo ""
+    echo "  ⏭  건너뛴 스테이지:${SKIPPED_STAGES}  (MEETNOTE_STAGES=${MEETNOTE_STAGES})"
+fi
 
 # Parse counts — macOS BSD grep에는 -P가 없어서 GNU lookbehind를 못 씀.
 # 대신 -o + 정규식으로 "N passed" / "N failed" 문자열을 뽑고 숫자 부분만 남긴다.
@@ -543,10 +602,19 @@ extract_count() {
     fi
 }
 
-BACKEND_PASSED=$(extract_count /tmp/meetnote-test-backend.log passed)
-BACKEND_FAILED=$(extract_count /tmp/meetnote-test-backend.log failed)
-E2E_PASSED=$(extract_count /tmp/meetnote-test-e2e.log passed)
-E2E_FAILED=$(extract_count /tmp/meetnote-test-e2e.log failed)
+# 돌지 않은 스테이지는 0 — 지난 실행이 남긴 /tmp 로그를 집계하지 않는다.
+if [ "$RAN_backend" = "1" ]; then
+    BACKEND_PASSED=$(extract_count /tmp/meetnote-test-backend.log passed)
+    BACKEND_FAILED=$(extract_count /tmp/meetnote-test-backend.log failed)
+else
+    BACKEND_PASSED=0; BACKEND_FAILED=0
+fi
+if [ "$RAN_e2e" = "1" ]; then
+    E2E_PASSED=$(extract_count /tmp/meetnote-test-e2e.log passed)
+    E2E_FAILED=$(extract_count /tmp/meetnote-test-e2e.log failed)
+else
+    E2E_PASSED=0; E2E_FAILED=0
+fi
 HAPPY_PASSED=${HAPPY_PASSED:-0}
 HAPPY_FAILED=${HAPPY_FAILED:-0}
 TOTAL_PASSED=$((BACKEND_PASSED + E2E_PASSED + HAPPY_PASSED))
@@ -566,10 +634,15 @@ echo ""
 echo "  ┌────────────────────────────┬────────┬────────┬────────┐"
 echo "  │ 레이어                     │ 통과   │ 실패   │ 상태   │"
 echo "  ├────────────────────────────┼────────┼────────┼────────┤"
-printf "  │ [1/4] Backend API          │ %6s │ %6s │ %s │\n" "$BACKEND_PASSED" "$BACKEND_FAILED" "$([ "${BACKEND_FAILED:-0}" = "0" ] && echo -e "${GREEN}  OK${NC}" || echo -e "${RED}FAIL${NC}")"
-printf "  │ [2/4] TypeScript 빌드      │      - │      - │ %s │\n" "$([ $PASS -ge 2 ] && echo -e "${GREEN}  OK${NC}" || echo -e "${RED}FAIL${NC}")"
-printf "  │ [3/4] Playwright E2E       │ %6s │ %6s │ %s │\n" "$E2E_PASSED" "$E2E_FAILED" "$([ "${E2E_FAILED:-0}" = "0" ] && echo -e "${GREEN}  OK${NC}" || echo -e "${RED}FAIL${NC}")"
-printf "  │ [4/4] 해피 패스 (real)     │ %6s │ %6s │ %s │\n" "$HAPPY_PASSED" "$HAPPY_FAILED" "$([ "${HAPPY_FAILED:-0}" = "0" ] && echo -e "${GREEN}  OK${NC}" || echo -e "${RED}FAIL${NC}")"
+layer_status() {  # $1=RAN 플래그, $2=실패수
+    if [ "$1" != "1" ]; then echo -e "${GRAY}SKIP${NC}"
+    elif [ "${2:-0}" = "0" ]; then echo -e "${GREEN}  OK${NC}"
+    else echo -e "${RED}FAIL${NC}"; fi
+}
+printf "  │ [1/4] Backend API          │ %6s │ %6s │ %s │\n" "$BACKEND_PASSED" "$BACKEND_FAILED" "$(layer_status "$RAN_backend" "$BACKEND_FAILED")"
+printf "  │ [2/4] TypeScript 빌드      │      - │      - │ %s │\n" "$([ "$RAN_build" != "1" ] && echo -e "${GRAY}SKIP${NC}" || { [ $PASS -ge 1 ] && echo -e "${GREEN}  OK${NC}" || echo -e "${RED}FAIL${NC}"; })"
+printf "  │ [3/4] Playwright E2E       │ %6s │ %6s │ %s │\n" "$E2E_PASSED" "$E2E_FAILED" "$(layer_status "$RAN_e2e" "$E2E_FAILED")"
+printf "  │ [4/4] 해피 패스 (real)     │ %6s │ %6s │ %s │\n" "$HAPPY_PASSED" "$HAPPY_FAILED" "$(layer_status "$RAN_happy" "$HAPPY_FAILED")"
 echo "  ├────────────────────────────┼────────┼────────┼────────┤"
 OVERALL_FAIL=$((FAIL + HAPPY_FAILED))
 printf "  │ 합계                       │ %6s │ %6s │ %s │\n" "$TOTAL_PASSED" "$TOTAL_FAILED" "$([ $OVERALL_FAIL -eq 0 ] && echo -e "${GREEN}  OK${NC}" || echo -e "${RED}FAIL${NC}")"

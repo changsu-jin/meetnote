@@ -1,0 +1,68 @@
+#!/bin/bash
+#
+# MeetNote pre-push — 밖으로 나가기 전 전체 검증.
+#
+#   일반 push (master 등)   → 전체 스위트 SSO OFF 1회        (~6분)
+#   태그 push (refs/tags/v*) → 두 모드 전부 (OFF + ON)        (~12~15분)
+#
+# 태그는 곧 배포다 — GitHub Release(BRAT)와 GHCR 이미지가 태그에서 빌드된다.
+# 그래서 태그를 밀 때만 단체 모드(SSO ON)까지 완전히 검증한다.
+# 자세한 계층: docs/LIFECYCLE.md
+#
+
+ROOT="$(git rev-parse --show-toplevel)"
+
+# git 은 push 대상 ref 목록을 stdin 으로 준다: <local ref> <local sha> <remote ref> <remote sha>
+PUSHING_TAG=0
+while read -r _local_ref _local_sha remote_ref _remote_sha; do
+    case "$remote_ref" in
+        refs/tags/v*) PUSHING_TAG=1 ;;
+    esac
+done
+
+if [ "$PUSHING_TAG" = "1" ]; then
+    echo ""
+    echo "=== pre-push: 릴리즈 태그 감지 — 두 모드 전부 검증 ==="
+    echo "로그: /tmp/run-tests-prepush-off.log / /tmp/run-tests-prepush-on.log"
+    echo ""
+
+    bash "$ROOT/run-tests.sh" 2>&1 | tee /tmp/run-tests-prepush-off.log
+    if [ ${PIPESTATUS[0]} -ne 0 ]; then
+        echo ""
+        echo "✗ SSO OFF 트랙 실패 — push 중단. (개인 사용자 회귀 가능성)"
+        echo ""
+        exit 1
+    fi
+
+    MEETNOTE_TEST_SSO=1 bash "$ROOT/run-tests.sh" 2>&1 | tee /tmp/run-tests-prepush-on.log
+    if [ ${PIPESTATUS[0]} -ne 0 ]; then
+        echo ""
+        echo "✗ SSO ON 트랙 실패 — push 중단. (단체 모드 회귀)"
+        echo ""
+        exit 1
+    fi
+
+    echo ""
+    echo "✓ 두 모드 모두 통과 — 릴리즈 태그를 push 합니다."
+    echo "  릴리즈 전 수동 체크리스트(마이크/OS 실환경 5종)도 확인하세요."
+    echo ""
+    exit 0
+fi
+
+echo ""
+echo "=== pre-push: 전체 스위트 (SSO OFF) ==="
+echo "로그: /tmp/run-tests-prepush-off.log"
+echo "(단체 모드 SSO ON 은 릴리즈 태그 push 때 검증됩니다)"
+echo ""
+
+bash "$ROOT/run-tests.sh" 2>&1 | tee /tmp/run-tests-prepush-off.log
+if [ ${PIPESTATUS[0]} -ne 0 ]; then
+    echo ""
+    echo "✗ 전체 스위트 실패 — push 중단."
+    echo ""
+    exit 1
+fi
+
+echo ""
+echo "✓ 전체 통과 — push 합니다."
+echo ""
