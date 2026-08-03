@@ -5,17 +5,87 @@
  */
 
 import { test, expect } from "@playwright/test";
+import * as fs from "fs";
+import * as path from "path";
 import { connectObsidian, openSidePanel, waitForPanel, type ObsidianInstance } from "../helpers/obsidian";
 
 let obsidian: ObsidianInstance;
+
+// 이 spec 은 "처리 완료 녹음"이 있어야 참석자 섹션이 열린다. 예전엔 앞선 spec 이
+// 남긴 상태에 기대다 보니, 전체 스위트에서는 처리 완료 녹음이 없어 **spec 전체가
+// 조용히 skip** 됐다(회귀 차단이 실효 없었음). 그래서 여기서 직접 fixture 를 만든다.
+// 서버 판정 기준(server.py _aggregate_recordings_by_document):
+//   .done 파일 존재 → processed · meta 의 processing_results → primary WAV
+// STT 를 태우지 않고도 처리 완료 상태를 만들 수 있다.
+const RECORDINGS_DIR = path.resolve(__dirname, "../../../backend/data/recordings");
+const FIXTURE_WAV = path.resolve(__dirname, "../../../backend/tests/fixtures/test_meeting.wav");
+const TEST_EMAIL = "cs.jin@purple.io";
+const FIX_STEM = "participants_fixture";
+const wavDest = path.join(RECORDINGS_DIR, `${FIX_STEM}.wav`);
+const docName = `참석자픽스처`;
+const docPath = `meetings/${docName}.md`;
 
 test.beforeAll(async () => {
 	obsidian = await connectObsidian();
 	await openSidePanel(obsidian.window);
 	await waitForPanel(obsidian.window);
+
+	fs.mkdirSync(RECORDINGS_DIR, { recursive: true });
+	fs.copyFileSync(FIXTURE_WAV, wavDest);
+	fs.writeFileSync(
+		wavDest.replace(/\.wav$/, ".meta.json"),
+		JSON.stringify({
+			user_id: TEST_EMAIL,
+			document_name: docName,
+			document_path: docPath,
+			started_at: new Date().toISOString(),
+			speaker_map: { SPEAKER_00: "홍길동", SPEAKER_01: "이순신" },
+			processing_results: {
+				segments: [
+					{ start: 0, end: 3, speaker: "SPEAKER_00", text: "안녕하세요." },
+					{ start: 3, end: 6, speaker: "SPEAKER_01", text: "반갑습니다." },
+				],
+			},
+		}, null, 2),
+	);
+	fs.writeFileSync(wavDest.replace(/\.wav$/, ".done"), "");
+
+	// 회의 MD — vault API 로 만들어야 Obsidian 이 즉시 인덱싱한다
+	await obsidian.window.evaluate(async ({ p }) => {
+		const vault = (window as any).app.vault;
+		if (!vault.getAbstractFileByPath(p)) {
+			const dir = p.split("/").slice(0, -1).join("/");
+			if (dir && !vault.getAbstractFileByPath(dir)) await vault.createFolder(dir).catch(() => {});
+			await vault.create(p, "---\ntype: meeting\nparticipants: []\n---\n\n## 녹취록\n").catch(() => {});
+		}
+	}, { p: docPath });
+
+	// 패널 새로고침 → 이 녹음의 참석자 섹션 열기
+	await obsidian.window.evaluate(async () => {
+		const view = (window as any).app.workspace.getLeavesOfType("meetnote-side-panel")[0]?.view;
+		await view?.render();
+	});
+	await obsidian.window.waitForTimeout(1500);
+
+	const participantBtn = obsidian.window.locator('.meetnote-process-btn:has-text("참석자")').first();
+	if (await participantBtn.isVisible().catch(() => false)) {
+		await participantBtn.click({ force: true });
+		await obsidian.window.waitForTimeout(2000);
+	}
 });
 
 test.afterAll(async () => {
+	// fixture 정리 — 다음 spec/실행에 새지 않도록
+	for (const ext of [".wav", ".meta.json", ".done"]) {
+		try { fs.unlinkSync(wavDest.replace(/\.wav$/, ext)); } catch { /* 없으면 무시 */ }
+	}
+	try {
+		await obsidian.window.evaluate(async ({ p }) => {
+			const vault = (window as any).app.vault;
+			const f = vault.getAbstractFileByPath(p);
+			if (f) await vault.delete(f).catch(() => {});
+		}, { p: docPath });
+	} catch { /* 브라우저가 이미 닫혔으면 무시 */ }
 	// Don't close browser
 });
 
