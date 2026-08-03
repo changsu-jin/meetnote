@@ -1380,6 +1380,8 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
     this.serverProcess = null;
     this.selectedWavPath = "";
     // WAV path for speaker mapping context
+    this.renderedWavPath = "";
+    // 현재 DOM 이 그려진 시점의 회의 — 입력 draft 주인 판정용
     this.selectedDocName = "";
     // Document name for display
     this.cachedNames = [];
@@ -1417,9 +1419,10 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
     if (this.rendering) return;
     this.rendering = true;
     try {
+      const draftOwner = this.renderedWavPath;
       const drafts = this.captureInputDrafts();
       await this._doRender();
-      this.restoreInputDrafts(drafts);
+      if (this.renderedWavPath === draftOwner) this.restoreInputDrafts(drafts);
     } finally {
       this.rendering = false;
     }
@@ -1481,6 +1484,7 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
     }
   }
   async _doRender() {
+    this.renderedWavPath = this.selectedWavPath;
     const container = this.containerEl.children[1];
     container.empty();
     container.addClass("meetnote-side-panel");

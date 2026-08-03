@@ -223,3 +223,43 @@ test("입력 중 재렌더돼도 수동 참석자 폼 값이 보존됨", async (
 	await after.nth(0).fill("");
 	await after.nth(1).fill("");
 });
+
+// S69: 다른 회의로 전환하면 입력 draft 는 폐기된다 (TASK-020 사이드이펙트 차단)
+// S68 의 draft 보존이 회의 경계를 넘으면 안 된다 — 넘으면 A 회의에서 치던 이름이
+// B 회의의 빈 폼에 떠 있고, 모르고 "추가" 하면 엉뚱한 참석자가 들어간다.
+// 재현: "직전 렌더는 다른 회의였다"(renderedWavPath) 상태에서 render() 를 태운다.
+// 실제 전환도 같은 구조 — 클릭 핸들러가 selectedWavPath 를 먼저 바꾸고 render() 한다.
+test("회의를 바꾸면 이전 회의의 입력 draft 가 남지 않음", async () => {
+	const manualSection = obsidian.window.locator('.meetnote-subsection:has-text("수동 추가")');
+	if (!(await manualSection.isVisible().catch(() => false))) {
+		test.skip(true, "수동 추가 섹션 없음");
+		return;
+	}
+
+	const addForm = () =>
+		obsidian.window
+			.locator('.meetnote-batch-btn:has-text("추가")')
+			.filter({ hasNotText: "음성 참석자" })
+			.first()
+			.locator("xpath=..")
+			.locator(".meetnote-speaker-input");
+
+	await addForm().nth(0).fill("전환테스트");
+	await addForm().nth(1).fill("switch@example.com");
+
+	await obsidian.window.evaluate(async () => {
+		const view = (window as any).app.workspace.getLeavesOfType("meetnote-side-panel")[0]?.view;
+		if (!view) return;
+		// 직전 렌더가 다른 회의였던 상태로 만든 뒤 재렌더 → draft 주인이 달라진다
+		view.renderedWavPath = "/tmp/__previous_meeting__.wav";
+		await view.render();
+	});
+	await obsidian.window.waitForTimeout(500);
+
+	const leaked = await obsidian.window.evaluate(() =>
+		Array.from(document.querySelectorAll<HTMLInputElement>("input.meetnote-speaker-input"))
+			.map((el) => el.value)
+			.filter((v) => v === "전환테스트"),
+	);
+	expect(leaked).toEqual([]);
+});

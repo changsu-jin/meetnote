@@ -157,6 +157,7 @@
 |----|---------|-----------|:------:|
 | S66 | 옛 meta.json (user_id 키 자체 없음, document_name 없음) — SSO OFF 모드에서 정상 표시. Phase 1 시절 데이터 회귀 차단 | test_recordings.py | O |
 | S67 | 옛 meta.json (speaker_map 키 없음, 화자 등록 전 데이터) — `unregistered_speakers` 0으로 정상 처리 | test_recordings.py | O |
+| S69 | **회의를 바꾸면 이전 회의의 입력 draft 폐기** (TASK-020 사이드이펙트 차단) — S68 의 보존이 회의 경계를 넘으면 A 에서 치던 이름이 B 의 빈 폼에 떠 엉뚱한 참석자가 추가된다. `renderedWavPath`(직전 렌더의 회의)로 주인 판정 | 06-participants.spec.ts | O |
 | S68 | 참석자 폼 입력 중 `render()`가 돌아도 값 보존 (TASK-020) — `_doRender()`의 `container.empty()`로 타이핑 중이던 이름/이메일이 사라지던 결함. 포커스 칸은 무조건, 나머지는 새 칸이 비었을 때만 복원 | 06-participants.spec.ts | O |
 
 ### 최종 해피 패스 (real audio full pipeline — 운영 흐름 재현)

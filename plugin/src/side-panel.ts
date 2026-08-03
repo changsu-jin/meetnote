@@ -50,6 +50,7 @@ export class MeetNoteSidePanel extends ItemView {
 	private processingQueue: PendingRecording[] = [];
 	private serverProcess: any = null;
 	private selectedWavPath: string = "";  // WAV path for speaker mapping context
+	private renderedWavPath: string = "";  // 현재 DOM 이 그려진 시점의 회의 — 입력 draft 주인 판정용
 	private selectedDocName: string = "";  // Document name for display
 	private cachedNames: string[] = [];    // Auto-suggest names from vault
 	private nameEmailMap: Record<string, string> = {};  // name → email mapping
@@ -93,9 +94,15 @@ export class MeetNoteSidePanel extends ItemView {
 		if (this.rendering) return;
 		this.rendering = true;
 		try {
+		// draft 의 주인 = 지금 화면에 그려져 있는 회의(직전 렌더 기준).
+		// selectedWavPath 는 클릭 핸들러에서 render() 호출 *전에* 이미 새 회의로
+		// 바뀌므로, 그 값으로 비교하면 회의 전환을 못 잡는다.
+		const draftOwner = this.renderedWavPath;
 		const drafts = this.captureInputDrafts();
 		await this._doRender();
-		this.restoreInputDrafts(drafts);
+		// 회의가 바뀌었으면 draft 폐기 — 그 값은 이전 회의에 속한 입력이라,
+		// 새 회의의 빈 폼에 되살아나면 엉뚱한 참석자가 추가된다.
+		if (this.renderedWavPath === draftOwner) this.restoreInputDrafts(drafts);
 		} finally {
 		this.rendering = false;
 		}
@@ -161,6 +168,8 @@ export class MeetNoteSidePanel extends ItemView {
 	}
 
 	private async _doRender(): Promise<void> {
+		// 이 DOM 이 어느 회의로 그려졌는지 기록 — 입력 draft 의 주인 판정 기준.
+		this.renderedWavPath = this.selectedWavPath;
 		const container = this.containerEl.children[1] as HTMLElement;
 		container.empty();
 		container.addClass("meetnote-side-panel");
