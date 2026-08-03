@@ -39,7 +39,16 @@ test.beforeAll(async () => {
 			document_name: docName,
 			document_path: docPath,
 			started_at: new Date().toISOString(),
-			speaker_map: { SPEAKER_00: "홍길동", SPEAKER_01: "이순신" },
+			// 음성 인식 참석자 섹션은 available_labels 로 뜨고, 그건 meta 의
+			// embeddings 키에서 온다 (routers/speakers.py last_meeting_speakers).
+			// 값은 표시에 쓰이지 않으므로 짧은 더미 벡터로 충분하다.
+			embeddings: { SPEAKER_00: [0, 0, 0], SPEAKER_01: [0, 0, 0] },
+			// rich 형식({name, email}) — 이메일이 있어야 "회의록 전송" 버튼이 뜬다
+			// (shared.parse_speaker_map 이 name/email 로 분해).
+			speaker_map: {
+				SPEAKER_00: { name: "홍길동", email: "hong@example.com" },
+				SPEAKER_01: { name: "이순신", email: "lee@example.com" },
+			},
 			processing_results: {
 				segments: [
 					{ start: 0, end: 3, speaker: "SPEAKER_00", text: "안녕하세요." },
