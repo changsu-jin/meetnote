@@ -9,7 +9,7 @@ import { MeetingWriter } from "./writer";
 import { RecorderStatusBar } from "./recorder-view";
 import { MeetNoteSidePanel, SIDE_PANEL_VIEW_TYPE } from "./side-panel";
 import { AudioCapture } from "./audio-capture";
-import { summarize, applySummaryToVault, parseSummaryText } from "./summarizer";
+import { summarize, applySummaryToVault, parseSummaryText, showSummaryFailure } from "./summarizer";
 import { SSOAuth } from "./auth";
 
 export default class MeetNotePlugin extends Plugin {
@@ -84,15 +84,10 @@ export default class MeetNotePlugin extends Plugin {
 				try {
 					this.statusBar.setProgress("요약 생성 중", 95);
 					const result = await summarize(segments);
-					if (result.success) {
-						summaryText = result.summary;
-					} else if (result.reason === "no-transcript") {
-						// 녹취 내용이 없으면 조용히 넘어감 — placeholder에 "(녹취 내용 없음)" 이 기록됨
-					} else if (result.reason === "engine-missing" || result.engine === "none") {
-						new Notice("Claude CLI/Ollama가 설치되어 있지 않아 요약을 생략합니다.", 5000);
-					} else {
-						new Notice("요약 생성에 실패했습니다. 콘솔 로그를 확인해주세요.", 8000);
-					}
+					const failure = showSummaryFailure(result);
+					summaryText = failure === undefined
+						? result.summary
+						: `### 요약\n(${failure})\n\n### 주요 결정사항\n(없음)\n\n### 액션아이템\n(없음)\n\n### 태그\n(없음)`;
 				} catch (err) {
 					console.error("[MeetNote] 요약 생성 실패:", err);
 					new Notice("요약 생성 중 오류가 발생했습니다.", 8000);

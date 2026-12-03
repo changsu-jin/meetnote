@@ -289,7 +289,7 @@ test("S33: 파싱 실패 시 (요약 파싱 실패) 표시", async () => {
 	expect(result.reason).toBe("parse-failed");
 
 	const content = await readDoc(obsidian.window, docPath);
-	expect(content).toContain("(요약 파싱 실패)");
+	expect(content).toContain("(요약 파싱 실패 — 요약 섹션을 찾을 수 없음)");
 	expect(content).not.toContain("(요약 생성 중...)");
 });
 
@@ -313,7 +313,7 @@ test("S34: 요약 생성 실패 시 (요약 생성 실패) 표시", async () => 
 	expect(result.reason).toBe("generation-failed");
 
 	const content = await readDoc(obsidian.window, docPath);
-	expect(content).toContain("(요약 생성 실패)");
+	expect(content).toContain("(요약 생성 실패 — Claude CLI 실행 오류)");
 	expect(content).not.toContain("(요약 생성 중...)");
 });
 
@@ -361,6 +361,36 @@ test("S34c: reason='no-transcript' 인 경우 녹취 내용 없음 메시지 표
 	expect(content).toContain("(녹취 내용 없음)");
 	expect(content).not.toContain("(요약 생성 중...)");
 	expect(content).not.toContain("(요약 생략");
+});
+
+test("시간 초과 사유가 기록되며 재시도 후 요약으로 교체된다", async () => {
+	const docPath = await createDoc(obsidian.window, "timeout-retry");
+
+	const result = await obsidian.window.evaluate(async (path: string) => {
+		const app = (window as any).app;
+		const file = app.vault.getAbstractFileByPath(path);
+		const plugin = app.plugins.plugins["meetnote"];
+		return await plugin.applySummaryToVault(app, file, {
+			success: false,
+			engine: "claude",
+			summary: "",
+			reason: "timeout",
+		});
+	}, docPath);
+
+	expect(result).toEqual({ ok: false, reason: "timeout" });
+	expect(await readDoc(obsidian.window, docPath)).toContain("요약 시간 초과 — Claude CLI가 5분 안에 완료되지 않음");
+
+	await obsidian.window.evaluate(async ({ path, summary }: { path: string; summary: string }) => {
+		const app = (window as any).app;
+		const file = app.vault.getAbstractFileByPath(path);
+		const plugin = app.plugins.plugins["meetnote"];
+		await plugin.applySummaryToVault(app, file, { success: true, engine: "claude", summary });
+	}, { path: docPath, summary: VALID_SUMMARY });
+
+	const content = await readDoc(obsidian.window, docPath);
+	expect(content).toContain("핵심 논의 1");
+	expect(content).not.toContain("요약 시간 초과");
 });
 
 // ── S35: 라이브 녹음 종료 시 요약 적용 가능성 검증 ─────────────────────

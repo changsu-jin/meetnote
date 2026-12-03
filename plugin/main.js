@@ -1093,8 +1093,10 @@ var import_obsidian4 = require("obsidian");
 
 // src/summarizer.ts
 var import_obsidian3 = require("obsidian");
+var import_child_process = require("child_process");
 var MAX_TRANSCRIPT_CHARS = 5e4;
-var SUMMARY_TIMEOUT_MS = 12e4;
+var CLAUDE_TIMEOUT_MS = 3e5;
+var OLLAMA_TIMEOUT_MS = 18e4;
 var SUMMARY_PROMPT = `\uB2F9\uC2E0\uC740 \uD68C\uC758\uB85D \uC694\uC57D \uC804\uBB38\uAC00\uC785\uB2C8\uB2E4. \uC544\uB798 \uD68C\uC758 \uB179\uCDE8\uB85D\uC744 \uBD84\uC11D\uD558\uC5EC \uD55C\uAD6D\uC5B4\uB85C \uAD6C\uC870\uD654\uB41C \uC694\uC57D\uC744 \uC791\uC131\uD574\uC8FC\uC138\uC694.
 
 \uC624\uB298 \uB0A0\uC9DC: {today}
@@ -1175,33 +1177,53 @@ function parseSummaryText(raw) {
   return { ok, summary, decisions, actions, tags };
 }
 var PLACEHOLDER_RE = /\(요약 생성 중\.\.\.\)/g;
-async function applySummaryToVault(app, file, result) {
+function getFailureReason(result, parsed) {
   if (!result.success) {
-    const reason = result.reason ?? (result.engine === "none" ? "engine-missing" : "generation-failed");
-    const replacement = reason === "no-transcript" ? "(\uB179\uCDE8 \uB0B4\uC6A9 \uC5C6\uC74C)" : reason === "engine-missing" ? "(\uC694\uC57D \uC0DD\uB7B5 \u2014 AI \uC5D4\uC9C4 \uBBF8\uC124\uCE58)" : "(\uC694\uC57D \uC0DD\uC131 \uC2E4\uD328)";
-    try {
-      await app.vault.process(file, (c) => c.replace(PLACEHOLDER_RE, replacement));
-    } catch (err) {
-      console.error("[Summarizer] Failed to write fallback placeholder:", err);
+    return result.reason ?? (result.engine === "none" ? "engine-missing" : "generation-failed");
+  }
+  return parsed.ok ? void 0 : "parse-failed";
+}
+function describeSummaryFailure(result, reason) {
+  const engine = result.engine === "ollama" ? "Ollama" : "Claude CLI";
+  switch (reason) {
+    case "no-transcript":
+      return "\uB179\uCDE8 \uB0B4\uC6A9 \uC5C6\uC74C";
+    case "engine-missing":
+      return "\uC694\uC57D \uC0DD\uB7B5 \u2014 AI \uC5D4\uC9C4 \uBBF8\uC124\uCE58";
+    case "timeout": {
+      const minutes = (result.engine === "ollama" ? OLLAMA_TIMEOUT_MS : CLAUDE_TIMEOUT_MS) / 6e4;
+      return `\uC694\uC57D \uC2DC\uAC04 \uCD08\uACFC \u2014 ${engine}\uAC00 ${minutes}\uBD84 \uC548\uC5D0 \uC644\uB8CC\uB418\uC9C0 \uC54A\uC74C`;
     }
-    if (reason === "no-transcript") {
-    } else if (reason === "engine-missing") {
-      new import_obsidian3.Notice("Claude CLI/Ollama\uAC00 \uC124\uCE58\uB418\uC5B4 \uC788\uC9C0 \uC54A\uC544 \uC694\uC57D\uC744 \uC0DD\uB7B5\uD569\uB2C8\uB2E4.", 5e3);
-    } else {
-      new import_obsidian3.Notice("\uC694\uC57D \uC0DD\uC131\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4. \uCF58\uC194 \uB85C\uADF8\uB97C \uD655\uC778\uD574\uC8FC\uC138\uC694.", 8e3);
+    case "empty-output":
+      return `\uC694\uC57D \uC0DD\uC131 \uC2E4\uD328 \u2014 ${engine} \uC751\uB2F5\uC774 \uBE44\uC5B4 \uC788\uC74C`;
+    case "parse-failed":
+      return "\uC694\uC57D \uD30C\uC2F1 \uC2E4\uD328 \u2014 \uC694\uC57D \uC139\uC158\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC74C";
+    case "generation-failed":
+      return result.exitCode === void 0 ? `\uC694\uC57D \uC0DD\uC131 \uC2E4\uD328 \u2014 ${engine} \uC2E4\uD589 \uC624\uB958` : `\uC694\uC57D \uC0DD\uC131 \uC2E4\uD328 \u2014 ${engine} \uC885\uB8CC \uCF54\uB4DC ${result.exitCode}`;
+  }
+}
+function notifySummaryFailure(result, reason) {
+  const message = describeSummaryFailure(result, reason);
+  if (reason !== "no-transcript") {
+    new import_obsidian3.Notice(message, 8e3);
+  }
+  return message;
+}
+function showSummaryFailure(result) {
+  const reason = getFailureReason(result, parseSummaryText(result.summary));
+  return reason ? notifySummaryFailure(result, reason) : void 0;
+}
+async function applySummaryToVault(app, file, result) {
+  const parsed = parseSummaryText(result.summary);
+  const reason = getFailureReason(result, parsed);
+  if (reason) {
+    const message = notifySummaryFailure(result, reason);
+    try {
+      await app.vault.process(file, (content) => content.replace(PLACEHOLDER_RE, `(${message})`));
+    } catch (err) {
+      console.error("[Summarizer] Failed to write summary failure:", err);
     }
     return { ok: false, reason };
-  }
-  const parsed = parseSummaryText(result.summary);
-  if (!parsed.ok) {
-    console.warn("[Summarizer] Could not parse summary output. Raw text:\n", result.summary);
-    try {
-      await app.vault.process(file, (c) => c.replace(PLACEHOLDER_RE, "(\uC694\uC57D \uD30C\uC2F1 \uC2E4\uD328)"));
-    } catch (err) {
-      console.error("[Summarizer] Failed to write parse-failed placeholder:", err);
-    }
-    new import_obsidian3.Notice("\uC694\uC57D \uD615\uC2DD\uC744 \uC778\uC2DD\uD558\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4 (\uC694\uC57D \uD30C\uC2F1 \uC2E4\uD328). \uCF58\uC194 \uB85C\uADF8 \uD655\uC778.", 8e3);
-    return { ok: false, reason: "parse-failed" };
   }
   try {
     await app.vault.process(file, (content) => {
@@ -1212,7 +1234,7 @@ async function applySummaryToVault(app, file, result) {
           "m"
         );
         const body = val.trim() || "(\uC5C6\uC74C)";
-        u = u.replace(re, `$1
+        u = u.replace(re, (_match, heading) => `${heading}
 ${body}
 `);
       };
@@ -1272,7 +1294,6 @@ function getClaudePath() {
   return "claude";
 }
 var OLLAMA_MODEL = "exaone3.5:7.8b";
-var OLLAMA_TIMEOUT_MS = 18e4;
 function isOllamaAvailable() {
   try {
     const { execSync } = require("child_process");
@@ -1282,32 +1303,30 @@ function isOllamaAvailable() {
     return false;
   }
 }
-function summarizeWithOllama(prompt) {
+function runSummary(engine, binary, args, options) {
   return new Promise((resolve) => {
+    const fail = (reason, exitCode) => {
+      resolve({ success: false, summary: "", engine, reason, exitCode });
+    };
     try {
-      const { execFile } = require("child_process");
-      execFile(
-        "ollama",
-        ["run", OLLAMA_MODEL, prompt],
-        { timeout: OLLAMA_TIMEOUT_MS, maxBuffer: 10 * 1024 * 1024 },
-        (error, stdout, stderr) => {
-          if (error) {
-            console.warn("[Summarizer] Ollama failed:", error.message);
-            resolve({ success: false, summary: "", engine: "ollama" });
-            return;
-          }
-          const output = stdout.trim();
-          if (output) {
-            console.log(`[Summarizer] Summary generated via Ollama/${OLLAMA_MODEL} (${output.length} chars).`);
-            resolve({ success: true, summary: output, engine: "ollama" });
+      (0, import_child_process.execFile)(binary, args, options, (error, stdout) => {
+        if (error) {
+          if (error.killed && error.signal === "SIGTERM" && error.code == null) {
+            fail("timeout");
           } else {
-            resolve({ success: false, summary: "", engine: "ollama" });
+            fail("generation-failed", typeof error.code === "number" ? error.code : void 0);
           }
+          return;
         }
-      );
-    } catch (err) {
-      console.warn("[Summarizer] Failed to execute Ollama:", err);
-      resolve({ success: false, summary: "", engine: "none" });
+        const summary = stdout.trim();
+        if (!summary) {
+          fail("empty-output");
+          return;
+        }
+        resolve({ success: true, summary, engine });
+      });
+    } catch {
+      fail("generation-failed");
     }
   });
 }
@@ -1321,48 +1340,29 @@ async function summarize(segments) {
     console.log("[Summarizer] Claude CLI not found \u2014 trying Ollama...");
     if (isOllamaAvailable()) {
       const prompt2 = buildPrompt(transcript);
-      return summarizeWithOllama(prompt2);
+      return runSummary("ollama", "ollama", ["run", OLLAMA_MODEL, prompt2], {
+        encoding: "utf8",
+        timeout: OLLAMA_TIMEOUT_MS,
+        maxBuffer: 10 * 1024 * 1024
+      });
     }
     console.log("[Summarizer] Ollama not found \u2014 skipping summary.");
     return { success: false, summary: "", engine: "none", reason: "engine-missing" };
   }
   const prompt = buildPrompt(transcript);
-  return new Promise((resolve) => {
-    try {
-      const { execFile } = require("child_process");
-      const claudePath = getClaudePath();
-      const homedir = require("os").homedir();
-      const extraPaths = [
-        `${homedir}/.asdf/shims`,
-        `${homedir}/.asdf/installs/nodejs/24.2.0/bin`,
-        "/usr/local/bin",
-        "/opt/homebrew/bin"
-      ];
-      const env = { ...process.env, PATH: [...extraPaths, process.env.PATH || ""].join(":") };
-      const child = execFile(
-        claudePath,
-        ["-p", prompt],
-        { timeout: SUMMARY_TIMEOUT_MS, maxBuffer: 10 * 1024 * 1024, env },
-        (error, stdout, stderr) => {
-          if (error) {
-            console.warn("[Summarizer] Claude CLI failed:", error.message);
-            resolve({ success: false, summary: "", engine: "claude" });
-            return;
-          }
-          const output = stdout.trim();
-          if (output) {
-            console.log(`[Summarizer] Summary generated via Claude CLI (${output.length} chars).`);
-            resolve({ success: true, summary: output, engine: "claude" });
-          } else {
-            console.warn("[Summarizer] Claude CLI returned empty output.");
-            resolve({ success: false, summary: "", engine: "claude" });
-          }
-        }
-      );
-    } catch (err) {
-      console.warn("[Summarizer] Failed to execute Claude CLI:", err);
-      resolve({ success: false, summary: "", engine: "none" });
-    }
+  const homedir = require("os").homedir();
+  const extraPaths = [
+    `${homedir}/.asdf/shims`,
+    `${homedir}/.asdf/installs/nodejs/24.2.0/bin`,
+    "/usr/local/bin",
+    "/opt/homebrew/bin"
+  ];
+  const env = { ...process.env, PATH: [...extraPaths, process.env.PATH || ""].join(":") };
+  return runSummary("claude", getClaudePath(), ["-p", prompt], {
+    encoding: "utf8",
+    timeout: CLAUDE_TIMEOUT_MS,
+    maxBuffer: 10 * 1024 * 1024,
+    env
   });
 }
 
@@ -2922,14 +2922,18 @@ var MeetNotePlugin = class extends import_obsidian6.Plugin {
       try {
         this.statusBar.setProgress("\uC694\uC57D \uC0DD\uC131 \uC911", 95);
         const result = await summarize(segments);
-        if (result.success) {
-          summaryText = result.summary;
-        } else if (result.reason === "no-transcript") {
-        } else if (result.reason === "engine-missing" || result.engine === "none") {
-          new import_obsidian6.Notice("Claude CLI/Ollama\uAC00 \uC124\uCE58\uB418\uC5B4 \uC788\uC9C0 \uC54A\uC544 \uC694\uC57D\uC744 \uC0DD\uB7B5\uD569\uB2C8\uB2E4.", 5e3);
-        } else {
-          new import_obsidian6.Notice("\uC694\uC57D \uC0DD\uC131\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4. \uCF58\uC194 \uB85C\uADF8\uB97C \uD655\uC778\uD574\uC8FC\uC138\uC694.", 8e3);
-        }
+        const failure = showSummaryFailure(result);
+        summaryText = failure === void 0 ? result.summary : `### \uC694\uC57D
+(${failure})
+
+### \uC8FC\uC694 \uACB0\uC815\uC0AC\uD56D
+(\uC5C6\uC74C)
+
+### \uC561\uC158\uC544\uC774\uD15C
+(\uC5C6\uC74C)
+
+### \uD0DC\uADF8
+(\uC5C6\uC74C)`;
       } catch (err) {
         console.error("[MeetNote] \uC694\uC57D \uC0DD\uC131 \uC2E4\uD328:", err);
         new import_obsidian6.Notice("\uC694\uC57D \uC0DD\uC131 \uC911 \uC624\uB958\uAC00 \uBC1C\uC0DD\uD588\uC2B5\uB2C8\uB2E4.", 8e3);
