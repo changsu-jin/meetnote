@@ -36,6 +36,35 @@ def test_register_speaker_no_embedding(client):
         assert data.get("ok") is False or "message" in data
 
 
+def test_register_speaker_uses_selected_recording_embedding(client, sample_processed_wav, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import Mock, PropertyMock
+    import numpy as np
+    import server
+
+    wav = sample_processed_wav
+    meta_path = wav.with_suffix(".meta.json")
+    meta = json.loads(meta_path.read_text())
+    label = "SPEAKER_00"
+    meta["embeddings"] = {label: [1.0, 0.0]}
+    meta_path.write_text(json.dumps(meta))
+    monkeypatch.setattr(server.AppState, "last_meeting_embeddings", PropertyMock(return_value={
+        label: np.array([0.0, 1.0]),
+    }))
+    database = Mock()
+    database.list_speakers.return_value = []
+    database.add_speaker.return_value = SimpleNamespace(id="registered", name="Test", email="")
+    monkeypatch.setattr(server.state, "speaker_db", database)
+
+    response = client.post("/speakers/register", json={
+        "wav_path": str(wav), "speaker_label": label, "name": "Test", "email": "",
+    })
+
+    assert response.json()["ok"] is True
+    np.testing.assert_array_equal(database.add_speaker.call_args.kwargs["embedding"], [1.0, 0.0])
+
+
 def test_register_speaker_with_embedding(client):
     """Register with embedding in last_meeting_embeddings via session."""
     import server

@@ -161,6 +161,7 @@ class Diarizer:
         self,
         wav_path: str | Path,
         *,
+        num_speakers: Optional[int] = None,
         min_speakers: Optional[int] = None,
         max_speakers: Optional[int] = None,
     ) -> list[DiarizationSegment]:
@@ -181,18 +182,14 @@ class Diarizer:
         if max_spk is None:
             max_spk = _MAX_SPEAKERS_DEFAULT
 
-        logger.info(
-            "Running diarization on '%s' (speakers: %d-%d) ...",
-            wav_path.name, min_spk, max_spk,
+        speaker_options = (
+            {"num_speakers": num_speakers}
+            if num_speakers is not None
+            else {"min_speakers": min_spk, "max_speakers": max_spk}
         )
-
+        logger.info("Running diarization on '%s' (%s) ...", wav_path.name, speaker_options)
         waveform, sample_rate = self._load_wav(wav_path)
-
-        result = pipeline(
-            {"waveform": waveform, "sample_rate": sample_rate},
-            min_speakers=min_spk,
-            max_speakers=max_spk,
-        )
+        result = pipeline({"waveform": waveform, "sample_rate": sample_rate}, **speaker_options)
 
         # pyannote 4.x returns DiarizeOutput; extract the Annotation object
         if hasattr(result, "speaker_diarization"):

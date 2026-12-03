@@ -382,16 +382,13 @@ participants: []
 		await obsidian.window.waitForTimeout(2500);
 
 		// 서버 API로 직접 확인 (UI 렌더 타이밍에 의존하지 않음)
-		const wavPath = await obsidian.window.evaluate(() => {
-			const leaves = (window as any).app.workspace.getLeavesOfType(
-				"meetnote-side-panel",
-			);
-			return leaves[0]?.view?.selectedWavPath || "";
-		});
+		const recordingsResponse = await fetch(`${SERVER_URL}/recordings/all`, { headers: getTestAuthHeaders() });
+		const { recordings }: { recordings: Array<{ document_path: string; path: string }> } = await recordingsResponse.json();
+		const wavPath = recordings.find((recording) => recording.document_path === docPath)?.path;
 		expect(wavPath).toBeTruthy();
 
 		const resp = await fetch(
-			`${SERVER_URL}/participants/manual?wav_path=${encodeURIComponent(wavPath)}`,
+			`${SERVER_URL}/participants/manual?wav_path=${encodeURIComponent(wavPath || "")}`,
 			{ headers: getTestAuthHeaders() },
 		);
 		const data = await resp.json();

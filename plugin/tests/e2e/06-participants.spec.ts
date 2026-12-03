@@ -18,7 +18,7 @@ let obsidian: ObsidianInstance;
 //   .done 파일 존재 → processed · meta 의 processing_results → primary WAV
 // STT 를 태우지 않고도 처리 완료 상태를 만들 수 있다.
 const RECORDINGS_DIR = path.resolve(__dirname, "../../../backend/data/recordings");
-const FIXTURE_WAV = path.resolve(__dirname, "../../../backend/tests/fixtures/test_meeting.wav");
+const FIXTURE_WAV = process.env.MEETNOTE_TEST_PARTICIPANT_WAV || path.resolve(__dirname, "../../../backend/tests/fixtures/test_meeting.wav");
 const TEST_EMAIL = "cs.jin@purple.io";
 const FIX_STEM = "participants_fixture";
 const wavDest = path.join(RECORDINGS_DIR, `${FIX_STEM}.wav`);
@@ -152,62 +152,19 @@ test("수동 참석자 추가 폼 존재", async () => {
 	await expect(addBtn).toBeVisible();
 });
 
-// S25: 수동 참석자 추가/삭제 — API 레벨 테스트
+// S25: 수동 참석자 추가 및 삭제
 test("수동 참석자 추가 후 삭제", async () => {
-	// Check if we have a selected recording
-	const hasContext = await obsidian.window.evaluate(() => {
-		const leaves = (window as any).app.workspace.getLeavesOfType("meetnote-side-panel");
-		return leaves.length > 0 && !!leaves[0].view.selectedWavPath;
-	});
+	const roster = obsidian.window.locator(".meetnote-active-participants");
+	const add = roster.getByRole("button", { name: "추가", exact: true });
+	const fields = add.locator("xpath=..").locator("input");
+	await fields.nth(0).fill("_test_participant");
+	await fields.nth(1).fill("test@e2e.com");
+	await add.click();
 
-	if (!hasContext) {
-		test.skip(true, "선택된 녹음 없음");
-		return;
-	}
-
-	// Add a test participant via API
-	const addResult = await obsidian.window.evaluate(async () => {
-		const leaves = (window as any).app.workspace.getLeavesOfType("meetnote-side-panel");
-		const view = leaves[0].view;
-		try {
-			const resp = await view.api("/participants/add", {
-				method: "POST",
-				body: { wav_path: view.selectedWavPath, name: "_test_participant", email: "test@e2e.com" },
-			});
-			return resp.ok;
-		} catch { return false; }
-	});
-
-	if (!addResult) {
-		test.skip(true, "참석자 추가 실패");
-		return;
-	}
-
-	// Re-render and check
-	await obsidian.window.evaluate(() => {
-		const leaves = (window as any).app.workspace.getLeavesOfType("meetnote-side-panel");
-		for (const leaf of leaves) leaf.view.render();
-	});
-	await obsidian.window.waitForTimeout(2000);
-
-	// Verify participant appears
-	const testParticipant = obsidian.window.locator('.meetnote-participant-name:has-text("_test_participant")');
-	await expect(testParticipant).toBeVisible({ timeout: 5000 });
-
-	// Remove test participant
-	await obsidian.window.evaluate(async () => {
-		const leaves = (window as any).app.workspace.getLeavesOfType("meetnote-side-panel");
-		const view = leaves[0].view;
-		await view.api("/participants/remove", {
-			method: "POST",
-			body: { wav_path: view.selectedWavPath, name: "_test_participant" },
-		});
-		await view.render();
-	});
-	await obsidian.window.waitForTimeout(2000);
-
-	// Verify removed
-	await expect(testParticipant).not.toBeVisible();
+	const participant = roster.locator(".meetnote-participant-row").filter({ hasText: "_test_participant" });
+	await expect(participant).toBeVisible();
+	await participant.getByRole("button", { name: "삭제", exact: true }).click();
+	await expect(participant).toHaveCount(0);
 });
 
 // S26: 참석자 변경 시 문서 갱신 확인
@@ -307,7 +264,6 @@ test("입력 중 재렌더돼도 수동 참석자 폼 값이 보존됨", async (
 // S68 의 draft 보존이 회의 경계를 넘으면 안 된다 — 넘으면 A 회의에서 치던 이름이
 // B 회의의 빈 폼에 떠 있고, 모르고 "추가" 하면 엉뚱한 참석자가 들어간다.
 // 재현: "직전 렌더는 다른 회의였다"(renderedWavPath) 상태에서 render() 를 태운다.
-// 실제 전환도 같은 구조 — 클릭 핸들러가 selectedWavPath 를 먼저 바꾸고 render() 한다.
 test("회의를 바꾸면 이전 회의의 입력 draft 가 남지 않음", async () => {
 	const manualSection = obsidian.window.locator('.meetnote-subsection:has-text("수동 추가")');
 	if (!(await manualSection.isVisible().catch(() => false))) {

@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import logging
 import os
 import struct
+import tempfile
 import threading
 import wave
 from contextlib import asynccontextmanager
@@ -24,14 +26,14 @@ import numpy as np
 import uvicorn
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from config_env import AppConfig, load_config, config_to_transcriber_dict
 from recorder.analytics import compute_speaking_stats
 from recorder.crypto import RecordingCrypto, SecurityConfig as CryptoSecurityConfig
 from recorder.meeting_search import MeetingSearcher
-from recorder.diarizer import Diarizer
+from recorder.diarizer import DiarizationSegment, Diarizer
 from recorder.merger import merge
 from recorder.transcript_corrector import correct_transcript, apply_correction
 from recorder.speaker_db import SpeakerDB
@@ -386,11 +388,30 @@ class AppState:
         self.crypto: RecordingCrypto | None = None
         self.searcher: MeetingSearcher | None = None
         self.transcriber_lock = threading.Lock()
+        self.speaker_model_lock = threading.Lock()
         # SSO
         self.sso_client: "SSOClient | None" = None
         self.sso_config: "SSOConfig | None" = None
         # Active sessions (WebSocket → RecordingSession)
         self.sessions: dict[WebSocket, RecordingSession] = {}
+
+    def run_diarization(
+        self, wav_path: str, *, num_speakers: int | None = None
+    ) -> list[DiarizationSegment]:
+        with self.speaker_model_lock:
+            if not self.diarizer:
+                raise RuntimeError("Diarizer is unavailable")
+            if num_speakers is None:
+                return self.diarizer.run(wav_path)
+            return self.diarizer.run(wav_path, num_speakers=num_speakers)
+
+    def extract_speaker_embeddings(
+        self, wav_path: str, segments: list[DiarizationSegment]
+    ) -> dict[str, np.ndarray]:
+        with self.speaker_model_lock:
+            if not self.diarizer:
+                raise RuntimeError("Diarizer is unavailable")
+            return self.diarizer.extract_embeddings(wav_path, segments)
 
     def get_session(self, ws: WebSocket) -> RecordingSession:
         if ws not in self.sessions:
@@ -990,9 +1011,8 @@ def _find_related_recordings(wav_path: str, skip_done: bool = True) -> list[Path
     return related if related else [target_path]
 
 
-def _concatenate_wavs(wav_paths: list[Path]) -> str:
+def _concatenate_wavs(wav_paths: list[Path], destination: Path | None = None) -> str:
     """Concatenate multiple WAV files into a single temporary WAV file."""
-    import tempfile
     all_frames = bytearray()
     params = None
 
@@ -1005,12 +1025,81 @@ def _concatenate_wavs(wav_paths: list[Path]) -> str:
     if params is None:
         return str(wav_paths[0])
 
-    merged_path = str(wav_paths[0].parent / f"_merged_{wav_paths[0].stem}.wav")
+    merged_path = str(destination or wav_paths[0].with_name(f"_merged_{wav_paths[0].stem}.wav"))
     with wave.open(merged_path, "wb") as wf:
         wf.setparams(params)
         wf.writeframes(bytes(all_frames))
 
     return merged_path
+
+
+class SpeakerReanalysisRequest(BaseModel):
+    wav_path: str
+    speaker_count: int = Field(strict=True, ge=1, le=20)
+
+
+def _preview_recording_speakers(wavs: list[Path], speaker_count: int) -> dict:
+    # 분석용 복사본은 녹음 목록 밖에 두며 요청이 끊겨도 작업 종료 시 정리한다.
+    with tempfile.TemporaryDirectory(prefix="meetnote-speakers-") as scratch:
+        audio = str(wavs[0])
+        if len(wavs) > 1:
+            audio = _concatenate_wavs(wavs, Path(scratch) / "recording.wav")
+        segments = state.run_diarization(audio, num_speakers=speaker_count)
+        if not segments:
+            raise HTTPException(status_code=422, detail="오디오에서 화자를 찾을 수 없습니다.")
+
+        registered_names = {}
+        if state.speaker_db:
+            try:
+                embeddings = state.extract_speaker_embeddings(audio, segments)
+                matches = state.speaker_db.match_speakers(embeddings, update_history=False)
+                registered_names = {
+                    match.speaker_id: match.display_name for match in matches if match.matched_profile
+                }
+            except Exception:
+                logger.warning("Speaker reanalysis could not match registered profiles", exc_info=True)
+        return {"segments": [asdict(segment) for segment in segments], "registered_names": registered_names}
+
+
+@app.post("/recordings/speaker-preview")
+async def preview_recording_speakers(req: SpeakerReanalysisRequest, request: Request):
+    """Analyze saved audio without changing the recording, transcript, or speaker database."""
+    root = Path(_app_config.recordings_path).resolve()
+    target = Path(req.wav_path).resolve()
+    if target.parent != root or target.suffix != ".wav":
+        raise HTTPException(status_code=403, detail="녹음 경로를 확인해 주세요.")
+    uid = _effective_user_id(request, "")
+
+    def read_metadata(path: Path) -> dict:
+        metadata = path.with_suffix(".meta.json")
+        if not metadata.is_file() or metadata.is_symlink():
+            return {}
+        return json.loads(metadata.read_text())
+
+    try:
+        metadata = read_metadata(target)
+        owner = metadata.get("user_id", "")
+        doc_path = metadata.get("document_path", "")
+        if not target.is_file() or not doc_path or (_app_config.sso.enabled and (not uid or uid != owner)):
+            raise HTTPException(status_code=404, detail="회의록에 연결된 녹음을 찾을 수 없습니다.")
+        wavs = [
+            path for path in _find_related_recordings(str(target), skip_done=False)
+            if not path.is_symlink() and read_metadata(path).get("user_id", "") == owner
+        ]
+        if metadata.get("silent") or not wavs:
+            raise HTTPException(status_code=422, detail="분석할 음성이 없습니다.")
+        markers = [path.with_suffix(".done") for path in wavs]
+        if any(not marker.is_file() or marker.is_symlink() for marker in markers):
+            raise HTTPException(status_code=409, detail="녹취록 처리가 완료된 뒤 다시 시도해 주세요.")
+        if len({marker.read_text() for marker in markers}) > 1:
+            raise HTTPException(status_code=409, detail="따로 전사된 이어 녹음은 화자 재분석을 적용할 수 없습니다.")
+        result = await asyncio.to_thread(_preview_recording_speakers, wavs, req.speaker_count)
+        return {"ok": True, **result}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Speaker reanalysis failed")
+        raise HTTPException(status_code=500, detail="화자 재분석에 실패했습니다. 다시 시도해 주세요.") from exc
 
 
 class ProcessFileRequest(BaseModel):
@@ -1094,13 +1183,13 @@ async def process_file(req: ProcessFileRequest):
         speaker_map: dict[str, str] = {}
         try:
             await progress("diarization", 55.0)
-            diarization_segments = await asyncio.to_thread(state.diarizer.run, process_wav)
+            diarization_segments = await asyncio.to_thread(state.run_diarization, process_wav)
             await progress("diarization", 75.0)
 
             if diarization_segments:
                 await progress("speaker_embedding", 78.0)
                 speaker_embeddings = await asyncio.to_thread(
-                    state.diarizer.extract_embeddings, process_wav, diarization_segments,
+                    state.extract_speaker_embeddings, process_wav, diarization_segments,
                 )
                 await progress("speaker_embedding", 82.0)
 

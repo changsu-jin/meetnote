@@ -10,6 +10,7 @@
 import { ItemView, Modal, Notice, WorkspaceLeaf, TFile, requestUrl, setIcon } from "obsidian";
 import type MeetNotePlugin from "./main";
 import { summarize, applySummaryToVault, type FinalSegment } from "./summarizer";
+import { readTranscript, replaceTranscriptLabels, SpeakerReanalysisModal, type SpeakerPreview } from "./speaker-reanalysis";
 
 export const SIDE_PANEL_VIEW_TYPE = "meetnote-side-panel";
 
@@ -37,7 +38,6 @@ interface LastMeetingSpeaker {
 	speaker_map: Record<string, string>;
 	speaker_email_map?: Record<string, string>;
 	available_labels: string[];
-	wav_path?: string;
 }
 
 export class MeetNoteSidePanel extends ItemView {
@@ -49,9 +49,10 @@ export class MeetNoteSidePanel extends ItemView {
 	// processRecording finally에서 다음 항목을 자동으로 꺼내 처리한다.
 	private processingQueue: PendingRecording[] = [];
 	private serverProcess: any = null;
-	private selectedWavPath: string = "";  // WAV path for speaker mapping context
 	private renderedWavPath: string = "";  // 현재 DOM 이 그려진 시점의 회의 — 입력 draft 주인 판정용
-	private selectedDocName: string = "";  // Document name for display
+	private activeDocument: TFile | null = null;
+	private documentRevision = 0;
+	private rerenderForDocument = false;
 	private cachedNames: string[] = [];    // Auto-suggest names from vault
 	private nameEmailMap: Record<string, string> = {};  // name → email mapping
 	private collapsedSections: Set<string> = new Set();
@@ -76,11 +77,22 @@ export class MeetNoteSidePanel extends ItemView {
 	}
 
 	async onOpen(): Promise<void> {
+		this.activeDocument = this.app.workspace.getActiveFile();
+		this.registerEvent(this.app.workspace.on("file-open", (file) => {
+			if (file === this.activeDocument) return;
+			this.activeDocument = file;
+			this.documentRevision++;
+			this.containerEl.querySelector(".meetnote-active-participants")?.remove();
+			if (this.rendering) this.rerenderForDocument = true;
+			else void this.render();
+		}));
 		await this.render();
 	}
 
 	async onClose(): Promise<void> {
 		this.clearHeaderRefresh();
+		this.documentRevision++;
+		this.rerenderForDocument = false;
 	}
 
 	private clearHeaderRefresh(): void {
@@ -94,17 +106,19 @@ export class MeetNoteSidePanel extends ItemView {
 		if (this.rendering) return;
 		this.rendering = true;
 		try {
-		// draft 의 주인 = 지금 화면에 그려져 있는 회의(직전 렌더 기준).
-		// selectedWavPath 는 클릭 핸들러에서 render() 호출 *전에* 이미 새 회의로
-		// 바뀌므로, 그 값으로 비교하면 회의 전환을 못 잡는다.
-		const draftOwner = this.renderedWavPath;
-		const drafts = this.captureInputDrafts();
-		await this._doRender();
-		// 회의가 바뀌었으면 draft 폐기 — 그 값은 이전 회의에 속한 입력이라,
-		// 새 회의의 빈 폼에 되살아나면 엉뚱한 참석자가 추가된다.
-		if (this.renderedWavPath === draftOwner) this.restoreInputDrafts(drafts);
+			const draftOwner = this.renderedWavPath;
+			const drafts = this.captureInputDrafts();
+			const revision = this.documentRevision;
+			await this._doRender(this.activeDocument, revision);
+			if (revision === this.documentRevision && this.renderedWavPath === draftOwner) {
+				this.restoreInputDrafts(drafts);
+			}
 		} finally {
-		this.rendering = false;
+			this.rendering = false;
+			if (this.rerenderForDocument) {
+				this.rerenderForDocument = false;
+				void this.render();
+			}
 		}
 	}
 
@@ -167,9 +181,8 @@ export class MeetNoteSidePanel extends ItemView {
 		}
 	}
 
-	private async _doRender(): Promise<void> {
-		// 이 DOM 이 어느 회의로 그려졌는지 기록 — 입력 draft 의 주인 판정 기준.
-		this.renderedWavPath = this.selectedWavPath;
+	private async _doRender(activeFile: TFile | null, revision: number): Promise<void> {
+		this.renderedWavPath = "";
 		const container = this.containerEl.children[1] as HTMLElement;
 		container.empty();
 		container.addClass("meetnote-side-panel");
@@ -444,6 +457,7 @@ export class MeetNoteSidePanel extends ItemView {
 		}
 
 		// ── Completed Recordings Section ──
+		let activeRecording: PendingRecording | undefined;
 		try {
 			const userId = this.plugin.settings.emailFromAddress;
 			const allResp = await this.api(`/recordings/all?user_id=${encodeURIComponent(userId)}`);
@@ -451,6 +465,7 @@ export class MeetNoteSidePanel extends ItemView {
 			const completed = allRecs
 				.filter((r) => r.processed)
 				.sort((a, b) => b.created - a.created);
+			activeRecording = completed.find((recording) => recording.document_path === activeFile?.path);
 
 			// User-id visibility check: warn if other users' meetings are hidden
 			if (userId) {
@@ -492,16 +507,32 @@ export class MeetNoteSidePanel extends ItemView {
 					const btnGroup = item.createDiv({ cls: "meetnote-btn-group" });
 					const mapBtn = btnGroup.createEl("button", { text: "참석자", cls: "meetnote-process-btn" });
 					mapBtn.addEventListener("click", async () => {
-						this.selectedWavPath = rec.path;
-						this.selectedDocName = rec.document_name || rec.filename;
-						const docPath = rec.document_path || "";
-						if (docPath) {
-							const file = this.app.vault.getAbstractFileByPath(docPath);
-							if (file) {
-								await this.app.workspace.getLeaf().openFile(file as any);
-							}
-						}
+						this.collapsedSections.delete("speakers");
+						await this.openRecordingDocument(rec);
 						await this.render();
+					});
+					const reanalyzeBtn = btnGroup.createEl("button", { text: "화자 재분석", cls: "meetnote-edit-btn" });
+					reanalyzeBtn.addEventListener("click", () => {
+						const file = this.app.vault.getAbstractFileByPath(rec.document_path || "");
+						if (!(file instanceof TFile)) {
+							new Notice("이 녹음에 연결된 회의록을 찾을 수 없습니다.");
+							return;
+						}
+						new SpeakerReanalysisModal(this.app, file, async (count, signal) => {
+							const response = await this.plugin.authFetch(`${this.getHttpBaseUrl()}/recordings/speaker-preview`, {
+								method: "POST",
+								headers: { "Content-Type": "application/json" },
+								body: JSON.stringify({ wav_path: rec.path, speaker_count: count }),
+								signal,
+							});
+							const result: SpeakerPreview | { ok?: false; detail?: string } =
+								await response.json().catch(() => ({}));
+							if (result?.ok !== true) {
+								throw new Error(typeof result?.detail === "string"
+									? result.detail : "화자 재분석을 시작할 수 없습니다. 서버와 녹음 상태를 확인해 주세요.");
+							}
+							return result;
+						}).open();
 					});
 					const requeueBtn = btnGroup.createEl("button", { text: "재처리", cls: "meetnote-edit-btn" });
 					requeueBtn.addEventListener("click", () => {
@@ -538,34 +569,26 @@ export class MeetNoteSidePanel extends ItemView {
 			// ignore — server might be offline
 		}
 
-		// ── Speaker Mapping Section (only when a recording is selected and exists) ──
-		if (this.selectedWavPath) {
-			// Verify selected recording still exists on server
-			try {
-				const checkResp = await this.api(`/recordings/all`);
-				const exists = (checkResp.recordings || []).some((r: any) => r.path === this.selectedWavPath);
-				if (!exists) {
-					this.selectedWavPath = "";
-					this.selectedDocName = "";
-				}
-			} catch { /* ignore */ }
-		}
-		if (this.selectedWavPath) {
-		const speakerContent = this.createCollapsibleSection(container, "speakers", "회의 참석자");
+		if (activeFile && activeRecording && activeRecording.document_path === activeFile.path && revision === this.documentRevision) {
+		const docPath = activeFile.path;
+		const wavPath = activeRecording.path;
+		const wavParam = `?wav_path=${encodeURIComponent(wavPath)}`;
 
 		if (this.cachedNames.length === 0) {
 			this.cachedNames = await this.loadSuggestNames();
 		}
 
 		try {
-			{
-				if (this.selectedDocName) {
-					speakerContent.createEl("div", { text: `📋 ${this.selectedDocName}`, cls: "meetnote-speaker-context" });
-				}
-
-				const wavParam = `?wav_path=${encodeURIComponent(this.selectedWavPath)}`;
-				const lastResp = await this.api(`/speakers/last-meeting${wavParam}`);
-				const lastMeeting: LastMeetingSpeaker = lastResp;
+			const [lastMeeting, manualResp]: [LastMeetingSpeaker, { participants?: Array<{ name: string; email: string }> }] =
+				await Promise.all([
+					this.api(`/speakers/last-meeting${wavParam}`),
+					this.api(`/participants/manual${wavParam}`).catch(() => ({})),
+				]);
+			if (revision === this.documentRevision && activeFile.path === docPath) {
+				const section = container.createDiv({ cls: "meetnote-active-participants" });
+				const speakerContent = this.createCollapsibleSection(section, "speakers", "회의 참석자");
+				speakerContent.createEl("div", { text: activeFile.basename, cls: "meetnote-speaker-context" });
+				this.renderedWavPath = wavPath;
 				const speakerInputs: Array<{ label: string; currentName: string; nameInput: HTMLInputElement; emailInput: HTMLInputElement }> = [];
 
 				// ── 음성 인식 참석자 ──
@@ -644,27 +667,23 @@ export class MeetNoteSidePanel extends ItemView {
 							return;
 						}
 
-						const wavPath = lastMeeting.wav_path || this.selectedWavPath || "";
-						let count = 0;
+						const replacements = new Map<string, string>();
 						for (const { label, currentName, nameInput, emailInput } of speakerInputs) {
 							const newName = nameInput.value.trim();
 							if (!newName || newName === currentName) continue;
 							try {
-								if (currentName.startsWith("화자")) {
-									await this.api("/speakers/register", { method: "POST", body: { speaker_label: label, name: newName, email: emailInput.value.trim(), wav_path: wavPath } });
-								} else {
-									await this.api("/speakers/reassign", { method: "POST", body: { wav_path: wavPath, speaker_label: label, old_name: currentName, new_name: newName, new_email: emailInput.value.trim() } });
-								}
-								count++;
+								const response = currentName.startsWith("화자")
+									? await this.api("/speakers/register", { method: "POST", body: { speaker_label: label, name: newName, email: emailInput.value.trim(), wav_path: wavPath } })
+									: await this.api("/speakers/reassign", { method: "POST", body: { wav_path: wavPath, speaker_label: label, old_name: currentName, new_name: newName, new_email: emailInput.value.trim() } });
+								if (!response.ok) continue;
+								replacements.set(label, newName);
+								replacements.set(currentName, newName);
 							} catch { /* skip */ }
 						}
-						if (count > 0) {
-							// 서버의 update_document_speaker는 meta speaker_map의 old_name을 기준으로
-							// 교체하는데, DB 매칭 결과로 meta에 이미 실명이 들어간 경우 old==new → skip되어
-							// 문서의 "화자N" 라벨이 그대로 남는 버그가 있다. 플러그인이 직접 sweep.
-							await this.sweepSpeakerLabelsInDocument(speakerInputs);
-							await this.updateDocumentParticipants();
-							new Notice(`${count}명 처리 완료!`);
+						if (replacements.size > 0) {
+							await this.sweepSpeakerLabelsInDocument(activeFile, replacements);
+							await this.updateDocumentParticipants(activeFile, wavPath);
+							new Notice("음성 참석자 정보를 저장했습니다.");
 							await this.render();
 						} else {
 							new Notice("변경할 이름을 입력하세요.");
@@ -676,7 +695,6 @@ export class MeetNoteSidePanel extends ItemView {
 				speakerContent.createEl("div", { text: "👤 수동 추가", cls: "meetnote-subsection" });
 
 				try {
-					const manualResp = await this.api(`/participants/manual?wav_path=${encodeURIComponent(this.selectedWavPath)}`);
 					const manualList: Array<{ name: string; email: string }> = manualResp.participants || [];
 
 					for (const p of manualList) {
@@ -697,8 +715,8 @@ export class MeetNoteSidePanel extends ItemView {
 						const actionCol = row.createDiv({ cls: "meetnote-participant-action" });
 						const removeBtn = actionCol.createEl("button", { text: "삭제", cls: "meetnote-delete-btn" });
 						removeBtn.addEventListener("click", async () => {
-							await this.api("/participants/remove", { method: "POST", body: { wav_path: this.selectedWavPath, name: p.name } });
-							await this.updateDocumentParticipants();
+							await this.api("/participants/remove", { method: "POST", body: { wav_path: wavPath, name: p.name } });
+							await this.updateDocumentParticipants(activeFile, wavPath);
 							new Notice(`${p.name} 제거됨`);
 							await this.render();
 						});
@@ -715,8 +733,8 @@ export class MeetNoteSidePanel extends ItemView {
 				addBtn.addEventListener("click", async () => {
 					const name = addInput.value.trim();
 					if (!name) { new Notice("이름을 입력하세요."); return; }
-					const resp = await this.api("/participants/add", { method: "POST", body: { wav_path: this.selectedWavPath, name, email: addEmailInput.value.trim() } });
-					if (resp.ok) { await this.updateDocumentParticipants(); new Notice(`${name} 추가됨`); await this.render(); }
+					const resp = await this.api("/participants/add", { method: "POST", body: { wav_path: wavPath, name, email: addEmailInput.value.trim() } });
+					if (resp.ok) { await this.updateDocumentParticipants(activeFile, wavPath); new Notice(`${name} 추가됨`); await this.render(); }
 					else { new Notice(resp.message || "추가 실패"); }
 				});
 
@@ -731,18 +749,12 @@ export class MeetNoteSidePanel extends ItemView {
 						const fromAddress = this.plugin.settings.emailFromAddress;
 						if (!fromAddress) { new Notice("설정에서 발신자 이메일을 입력하세요."); return; }
 
-						const docPath = await this.getSelectedDocPath();
-						if (!docPath) { new Notice("문서 경로를 찾을 수 없습니다."); return; }
-
-						// Read document content from vault (plugin side)
-						const file = this.app.vault.getAbstractFileByPath(docPath);
-						if (!file) { new Notice("문서를 찾을 수 없습니다."); return; }
-						const content = await this.app.vault.read(file as TFile);
+						const content = await this.app.vault.read(activeFile);
 
 						// Extract summary section for email body
 						const meetnoteMatch = content.match(/<!-- meetnote-start -->\s*\n([\s\S]*?)(?=## 녹취록|<!-- meetnote-end -->)/);
 						const emailBody = meetnoteMatch ? meetnoteMatch[1].trim() : content.slice(0, 3000);
-						const docName = (file as TFile).basename;
+						const docName = activeFile.basename;
 
 						emailBtn.setText("전송 중...");
 						emailBtn.setAttribute("disabled", "true");
@@ -750,7 +762,7 @@ export class MeetNoteSidePanel extends ItemView {
 						try {
 							// vault 절대 경로 구성 (GitLab 링크 생성용)
 							const vaultBasePath = (this.app.vault.adapter as any)?.basePath || "";
-							const vaultFilePath = vaultBasePath ? `${vaultBasePath}/${docPath}` : "";
+							const vaultFilePath = vaultBasePath ? `${vaultBasePath}/${activeFile.path}` : "";
 
 							const resp = await this.api("/email/send", {
 								method: "POST",
@@ -782,7 +794,7 @@ export class MeetNoteSidePanel extends ItemView {
 		} catch (err) {
 			// Server offline handled by banner above
 		}
-		} // end if (this.selectedWavPath)
+		}
 
 		// ── Speaker DB Management Section (always visible) ──
 		try {
@@ -955,6 +967,7 @@ export class MeetNoteSidePanel extends ItemView {
 
 		btn.setText("처리 중...");
 		btn.setAttribute("disabled", "true");
+		const documentRevision = this.documentRevision;
 		this.processing = true;
 		this.processingDocName = rec.document_name || rec.filename;
 		await this.render();
@@ -1038,8 +1051,9 @@ export class MeetNoteSidePanel extends ItemView {
 							console.error("[MeetNote] Related meetings link failed:", err);
 						}
 
-						// Auto-open the processed document
-						await this.app.workspace.getLeaf().openFile(file as TFile);
+						if (documentRevision === this.documentRevision) {
+							await this.app.workspace.getLeaf().openFile(file as TFile);
+						}
 					}
 				}
 
@@ -1049,9 +1063,6 @@ export class MeetNoteSidePanel extends ItemView {
 				if (linkedCount > 0) parts.push(`${linkedCount}개 연관 회의 링크`);
 				new Notice(parts.join("\n"), 8000);
 
-				// Auto-select this recording for speaker management
-				this.selectedWavPath = rec.path;
-				this.selectedDocName = rec.document_name || rec.filename;
 			} else {
 				new Notice(`처리 실패: ${resp.message}`, 10000);
 			}
@@ -1336,47 +1347,25 @@ export class MeetNoteSidePanel extends ItemView {
 			.replace(/\/$/, "");
 	}
 
-	/**
-	 * Batch save 후, 문서에 남아있는 "화자N" 라벨을 등록된 실명으로 일괄 치환.
-	 *
-	 * 서버의 update_document_speaker는 meta speaker_map 기준으로 old/new를 판단하는데,
-	 * DB 매칭 결과로 meta에 이미 실명이 들어간 경우 old==new → skip되어 문서의
-	 * "화자N"이 그대로 남는다. 이를 플러그인에서 직접 보정.
-	 */
+	/** Apply explicit participant renames to generated meeting content. */
 	private async sweepSpeakerLabelsInDocument(
-		speakerInputs: Array<{ label: string; currentName: string; nameInput: HTMLInputElement }>,
+		file: TFile,
+		replacements: Map<string, string>,
 	): Promise<void> {
-		const docPath = await this.getSelectedDocPath();
-		if (!docPath) return;
-		const file = this.app.vault.getAbstractFileByPath(docPath);
-		if (!file) return;
-
 		try {
-			await this.app.vault.process(file as TFile, (content) => {
-				let updated = content;
-				// [TASK-018] vault MD에 박힐 수 있는 모든 라벨 표기를 cover한다.
-				// backend는 매칭 안 됐을 때 segments.speaker를 "화자1/화자2" 한국어 라벨로
-				// 부여(server.py:1122)하고 plugin은 lastMeeting.speaker_map 기반 currentName
-				// ("화자N" 또는 실명)을 사용해왔다. 단 둘 사이 label 정렬 차이나 backend
-				// 비매칭 결과 재진입 등으로 vault MD에 currentName과 다른 표기(예: raw
-				// SPEAKER_NN 또는 인덱스 다른 화자N)가 박혀 있으면 단일 표기 매칭이 누락.
-				// 모든 가능 표기를 newName으로 일괄 치환해 vault MD 라벨 단일화.
-				const labelToName = new Map<string, string>();
-				speakerInputs.forEach((s, idx) => {
-					const newName = s.nameInput.value.trim();
-					if (!newName) return;
-					labelToName.set(`화자${idx + 1}`, newName);  // 한국어 인덱스 라벨
-					labelToName.set(s.label, newName);            // backend raw 라벨 (SPEAKER_NN)
-					labelToName.set(s.currentName, newName);      // panel render 시점 표기
-				});
-				for (const [pat, name] of labelToName) {
-					if (pat === name) continue;
-					const escaped = pat.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-					// negative lookahead on digits — "화자1"이 "화자10/11" 매칭 방지
-					const re = new RegExp(escaped + "(?!\\d)", "g");
-					updated = updated.replace(re, name);
-				}
-				return updated;
+			await this.app.vault.process(file, (content) => {
+				const { blocks } = readTranscript(content);
+				const labels = blocks.map((block) => replacements.get(block.label) ?? "");
+				const updated = replaceTranscriptLabels(content, blocks, labels);
+				const start = updated.indexOf("<!-- meetnote-start -->");
+				const end = updated.indexOf("\n## 녹취록", start);
+				if (start < 0 || end < 0) return updated;
+				const escaped = [...replacements.keys()]
+					.sort((a, b) => b.length - a.length)
+					.map((label) => label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+				const pattern = new RegExp(`(?:${escaped.join("|")})(?!\\d)`, "g");
+				const summary = updated.slice(start, end).replace(pattern, (label) => replacements.get(label) ?? label);
+				return updated.slice(0, start) + summary + updated.slice(end);
 			});
 		} catch (err) {
 			console.error("[MeetNote] sweepSpeakerLabelsInDocument failed:", err);
@@ -1384,25 +1373,19 @@ export class MeetNoteSidePanel extends ItemView {
 	}
 
 	/** Update document's participants list from meta (auto + manual) */
-	private async updateDocumentParticipants(): Promise<void> {
-		const docPath = await this.getSelectedDocPath();
-		if (!docPath) return;
-
-		const file = this.app.vault.getAbstractFileByPath(docPath);
-		if (!file) return;
-
+	private async updateDocumentParticipants(file: TFile, wavPath: string): Promise<void> {
 		try {
 			// Get all participants (auto-detected + manual)
-			const wavParam = `?wav_path=${encodeURIComponent(this.selectedWavPath)}`;
+			const wavParam = `?wav_path=${encodeURIComponent(wavPath)}`;
 			const lastResp = await this.api(`/speakers/last-meeting${wavParam}`);
 			const autoNames = Object.values(lastResp.speaker_map || {}) as string[];
 
-			const manualResp = await this.api(`/participants/manual?wav_path=${encodeURIComponent(this.selectedWavPath)}`);
+			const manualResp = await this.api(`/participants/manual?wav_path=${encodeURIComponent(wavPath)}`);
 			const manualNames = (manualResp.participants || []).map((p: any) => p.name);
 
 			const allParticipants = [...new Set([...autoNames, ...manualNames])];
 
-			await this.app.vault.process(file as any, (content) => {
+			await this.app.vault.process(file, (content) => {
 				// Update frontmatter participants
 				const fmMatch = content.match(/^(---\n[\s\S]*?\n---)/);
 				if (!fmMatch) return content;
@@ -1475,47 +1458,6 @@ export class MeetNoteSidePanel extends ItemView {
 		nameInput.addEventListener("blur", () => { setTimeout(() => { suggestList.style.display = "none"; }, 200); });
 	}
 
-	/** Replace speaker names in the linked document */
-	private async updateDocumentSpeakers(replacements: Array<{ from: string; to: string }>): Promise<void> {
-		// Find the document path from selected recording
-		const docPath = await this.getSelectedDocPath();
-		if (!docPath) return;
-
-		const file = this.app.vault.getAbstractFileByPath(docPath);
-		if (!file) return;
-
-		try {
-			await this.app.vault.process(file as any, (content) => {
-				let updated = content;
-				for (const { from, to } of replacements) {
-					// Replace **화자N**: → **실명**:
-					updated = updated.replace(new RegExp(`\\*\\*${from}\\*\\*`, "g"), `**${to}**`);
-					// Replace in speaking stats: 화자N 45% → 실명 45%
-					updated = updated.replace(new RegExp(`> ${from} `, "g"), `> ${to} `);
-					// Replace in participants
-					updated = updated.replace(new RegExp(`${from}(,|\\s|\\()`, "g"), `${to}$1`);
-				}
-				return updated;
-			});
-		} catch (err) {
-			console.error("[MeetNote] Failed to update document speakers:", err);
-		}
-	}
-
-	/** Get document path for the selected recording */
-	private async getSelectedDocPath(): Promise<string> {
-		if (!this.selectedWavPath) return "";
-		try {
-			const resp = await this.api(`/speakers/last-meeting?wav_path=${encodeURIComponent(this.selectedWavPath)}`);
-			// Get doc path from pending/all recordings
-			const allResp = await this.api(`/recordings/all?user_id=${encodeURIComponent(this.plugin.settings.emailFromAddress)}`);
-			const rec = (allResp.recordings || []).find((r: any) => r.path === this.selectedWavPath);
-			return rec?.document_path || "";
-		} catch {
-			return "";
-		}
-	}
-
 	/** Load names and emails from vault folder for auto-suggest */
 	private async loadSuggestNames(): Promise<string[]> {
 		const folderPath = this.plugin.settings.participantSuggestPath;
@@ -1537,17 +1479,6 @@ export class MeetNoteSidePanel extends ItemView {
 			} catch { /* ignore */ }
 		}
 		return names;
-	}
-
-	/** Get document name from WAV path's meta file */
-	private async getDocNameFromWav(wavPath: string): Promise<string> {
-		try {
-			const resp = await this.api(`/speakers/last-meeting?wav_path=${encodeURIComponent(wavPath)}`);
-			// Try to get doc name from meta
-			return "";  // API doesn't return doc name yet — use selectedDocName instead
-		} catch {
-			return "";
-		}
 	}
 
 	/** Use native fetch instead of Obsidian requestUrl (works offline/no-internet) */

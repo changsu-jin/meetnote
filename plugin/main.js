@@ -29,7 +29,7 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
 ));
 var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 
-// src/writer.ts
+// plugin/src/writer.ts
 var writer_exports = {};
 __export(writer_exports, {
   MeetingWriter: () => MeetingWriter,
@@ -55,8 +55,8 @@ function formatDate(date) {
   const d = pad2(date.getDate());
   return `${y}-${m}-${d}`;
 }
-function secondsToWallClock(seconds, startTime) {
-  return new Date(startTime.getTime() + seconds * 1e3);
+function secondsToWallClock(seconds2, startTime) {
+  return new Date(startTime.getTime() + seconds2 * 1e3);
 }
 function extractTags(summary) {
   const tagSectionMatch = summary.match(/###\s*태그\s*\n([\s\S]*?)(?=\n###|\n##|$)/);
@@ -109,7 +109,7 @@ function buildFrontmatter(tags, date, participants) {
 }
 var LIVE_MARKER_START, LIVE_MARKER_END, SECTION_MARKER_START, SECTION_MARKER_END, RELATED_MARKER_START, RELATED_MARKER_END, MeetingWriter;
 var init_writer = __esm({
-  "src/writer.ts"() {
+  "plugin/src/writer.ts"() {
     LIVE_MARKER_START = "<!-- meetnote-live-start -->";
     LIVE_MARKER_END = "<!-- meetnote-live-end -->";
     SECTION_MARKER_START = "<!-- meetnote-start -->";
@@ -351,18 +351,18 @@ var init_writer = __esm({
   }
 });
 
-// src/main.ts
+// plugin/src/main.ts
 var main_exports = {};
 __export(main_exports, {
   default: () => MeetNotePlugin
 });
 module.exports = __toCommonJS(main_exports);
-var import_obsidian6 = require("obsidian");
+var import_obsidian7 = require("obsidian");
 
-// src/settings.ts
+// plugin/src/settings.ts
 var import_obsidian = require("obsidian");
 
-// src/audio-capture.ts
+// plugin/src/audio-capture.ts
 var CHUNK_DURATION_SECONDS = 5;
 var TARGET_SAMPLE_RATE = 16e3;
 var SILENCE_RMS_THRESHOLD = 1e-3;
@@ -591,7 +591,7 @@ var AudioCapture = class {
   }
 };
 
-// src/settings.ts
+// plugin/src/settings.ts
 var DEFAULT_SETTINGS = {
   serverUrl: "ws://localhost:8765/ws",
   apiKey: "",
@@ -698,7 +698,7 @@ var MeetNoteSettingTab = class extends import_obsidian.PluginSettingTab {
   }
 };
 
-// src/backend-client.ts
+// plugin/src/backend-client.ts
 var import_obsidian2 = require("obsidian");
 var INITIAL_RECONNECT_DELAY = 1e3;
 var MAX_RECONNECT_DELAY = 3e4;
@@ -956,10 +956,10 @@ var BackendClient = class {
   }
 };
 
-// src/main.ts
+// plugin/src/main.ts
 init_writer();
 
-// src/recorder-view.ts
+// plugin/src/recorder-view.ts
 var RecorderStatusBar = class {
   constructor(statusBarEl) {
     this.timerInterval = null;
@@ -1074,9 +1074,9 @@ var RecorderStatusBar = class {
     const elapsedMs = this.elapsedProvider();
     const elapsed = Math.floor(elapsedMs / 1e3);
     const minutes = Math.floor(elapsed / 60);
-    const seconds = elapsed % 60;
+    const seconds2 = elapsed % 60;
     const mm = String(minutes).padStart(2, "0");
-    const ss = String(seconds).padStart(2, "0");
+    const ss = String(seconds2).padStart(2, "0");
     const chunkInfo = this.chunkCount > 0 ? ` | ${this.chunkCount}\uCCAD\uD06C \uC804\uC0AC` : "";
     this.el.setText(`\u{1F534} \uB179\uC74C \uC911 ${mm}:${ss}${chunkInfo}`);
   }
@@ -1088,10 +1088,10 @@ var RecorderStatusBar = class {
   }
 };
 
-// src/side-panel.ts
-var import_obsidian4 = require("obsidian");
+// plugin/src/side-panel.ts
+var import_obsidian5 = require("obsidian");
 
-// src/summarizer.ts
+// plugin/src/summarizer.ts
 var import_obsidian3 = require("obsidian");
 var MAX_TRANSCRIPT_CHARS = 5e4;
 var SUMMARY_TIMEOUT_MS = 12e4;
@@ -1366,9 +1366,182 @@ async function summarize(segments) {
   });
 }
 
-// src/side-panel.ts
+// plugin/src/speaker-reanalysis.ts
+var import_obsidian4 = require("obsidian");
+var MAX_REANALYSIS_SPEAKERS = 20;
+var clock = "(\\d+:[0-5]\\d:[0-5]\\d)";
+var timedLabel = new RegExp(`^### ${clock}(?: ~ ${clock})?\\r?\\n\\*\\*([^*\\r\\n]+)\\*\\*:([^\\r\\n]*)`, "gm");
+function seconds(time) {
+  return time.split(":").reduce((total, part) => total * 60 + Number(part), 0);
+}
+function maskFencedCode(content) {
+  let fence = "";
+  return content.replace(/[^\r\n]+/g, (line) => {
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (!fence) {
+      if (!marker) return line;
+      fence = marker[1];
+    } else if (marker && marker[1].startsWith(fence) && !marker[2].trim()) {
+      fence = "";
+    }
+    return " ".repeat(line.length);
+  });
+}
+function readTranscript(content) {
+  const markdown = maskFencedCode(content);
+  const meeting = /^## 회의 녹취록[ \t]*\r?$/gm;
+  const meetingHeadings = [...markdown.matchAll(meeting)];
+  const meetingHeading = meetingHeadings[meetingHeadings.length - 1];
+  const start = meetingHeading?.index ?? 0;
+  const end = markdown.indexOf("<!-- meetnote-end -->", start);
+  const section = markdown.slice(start, end < 0 ? void 0 : end);
+  const heading = /^## 녹취록[ \t]*\r?\n/m.exec(section);
+  if (!heading) return { blocks: [], wallClock: false };
+  const bodyStart = heading.index + heading[0].length;
+  const tail = section.slice(bodyStart);
+  const nextSection = /^(?:#{1,2} |### 연관 회의[ \t]*\r?$)/m.exec(tail);
+  const body = tail.slice(0, nextSection?.index);
+  const blocks = Array.from(body.matchAll(timedLabel), (match) => {
+    const [line, first, last, label, text] = match;
+    return {
+      label,
+      offset: start + bodyStart + match.index + line.indexOf("\n") + 3,
+      time: last ? `${first} ~ ${last}` : first,
+      start: seconds(first),
+      end: seconds(last || first),
+      text: text.trim()
+    };
+  });
+  const wallClock = /^> 녹음: \d{4}-\d{2}-\d{2} /m.test(section.slice(0, bodyStart));
+  return { blocks, wallClock };
+}
+function suggestSpeaker(block, segments, wallClock) {
+  if (wallClock || !/^(?:화자\d+|SPEAKER_\d+|재분석 화자 \d+)$/.test(block.label)) return "";
+  const end = block.end + 1;
+  const overlaps = segments.filter((segment) => segment.start < end && segment.end > block.start);
+  if (overlaps.length === 0 || overlaps.some((segment) => segment.speaker !== overlaps[0].speaker)) return "";
+  return overlaps[0].speaker;
+}
+function replaceTranscriptLabels(content, blocks, labels) {
+  for (let index = blocks.length - 1; index >= 0; index--) {
+    const { offset, label } = blocks[index];
+    const selected = labels[index];
+    if (!selected || selected === label) continue;
+    content = content.slice(0, offset) + selected + content.slice(offset + label.length);
+  }
+  return content;
+}
+function safeRegisteredName(name) {
+  return name && /^[\p{L}\p{M}\p{N} .·'-]+$/u.test(name) ? name : void 0;
+}
+var SpeakerReanalysisModal = class extends import_obsidian4.Modal {
+  constructor(app, file, analyze) {
+    super(app);
+    this.file = file;
+    this.analyze = analyze;
+  }
+  onOpen() {
+    this.setTitle("\uD654\uC790 \uC7AC\uBD84\uC11D");
+    this.contentEl.createEl("p", { text: this.file.basename });
+    const form = this.contentEl.createEl("form");
+    const label = form.createEl("label", { text: "\uCC38\uC11D\uC790 \uC218 " });
+    const count = label.createEl("input", {
+      type: "number",
+      attr: { min: "1", max: String(MAX_REANALYSIS_SPEAKERS), step: "1", required: "true" }
+    });
+    const status = form.createEl("p", { attr: { role: "status" } });
+    const preview = form.createDiv({ cls: "meetnote-speaker-preview" });
+    const actions = form.createDiv({ cls: "meetnote-confirm-actions" });
+    const cancel = actions.createEl("button", { text: "\uCDE8\uC18C", type: "button" });
+    const start = actions.createEl("button", { text: "\uC7AC\uBD84\uC11D", type: "submit", cls: "mod-cta" });
+    cancel.onclick = () => this.close();
+    form.onsubmit = (event) => {
+      event.preventDefault();
+      if (start.disabled || !start.isConnected) return;
+      count.disabled = true;
+      void this.run(count, status, preview, start, actions);
+    };
+    count.focus();
+  }
+  onClose() {
+    this.request?.abort();
+    this.contentEl.empty();
+  }
+  async run(countInput, status, preview, start, actions) {
+    const count = countInput.valueAsNumber;
+    this.request = new AbortController();
+    const { signal } = this.request;
+    start.disabled = true;
+    status.setText("\uC800\uC7A5\uB41C \uC624\uB514\uC624\uC5D0\uC11C \uD654\uC790\uB97C \uBD84\uC11D\uD558\uACE0 \uC788\uC2B5\uB2C8\uB2E4.");
+    try {
+      const path = this.file.path;
+      const snapshot = await this.app.vault.read(this.file);
+      const { blocks, wallClock } = readTranscript(snapshot);
+      if (blocks.length === 0) throw new Error("\uD68C\uC758\uB85D\uC5D0\uC11C \uC2DC\uAC04\uACFC \uD654\uC790\uAC00 \uD45C\uC2DC\uB41C \uB179\uCDE8 \uAD6C\uAC04\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
+      if (signal.aborted) return;
+      const result = await this.analyze(count, signal);
+      if (signal.aborted) return;
+      const speakers = [...new Set(result.segments.map((segment) => segment.speaker))].sort();
+      const names = new Map(speakers.map((speaker, index) => [
+        speaker,
+        safeRegisteredName(result.registered_names[speaker]) ?? `\uC7AC\uBD84\uC11D \uD654\uC790 ${index + 1}`
+      ]));
+      status.setText(`\uC9C0\uC815\uD55C \uCC38\uC11D\uC790 ${count}\uBA85 \xB7 \uBD84\uC11D\uB41C \uD654\uC790 ${speakers.length}\uBA85. \uB179\uCDE8 \uAD6C\uAC04\uBCC4 \uD654\uC790 \uD45C\uAE30\uB97C \uD655\uC778\uD574 \uC8FC\uC138\uC694.`);
+      if (wallClock) {
+        preview.createEl("p", { text: "\uC774 \uD68C\uC758\uB85D\uC740 \uB179\uC74C \uC2DC\uC791 \uC2DC\uAC01\uC774 \uBD84 \uB2E8\uC704\uB85C \uAE30\uB85D\uB418\uC5B4 \uC788\uC2B5\uB2C8\uB2E4. \uAD6C\uAC04\uBCC4 \uD654\uC790\uB97C \uC9C1\uC811 \uC120\uD0DD\uD574 \uC8FC\uC138\uC694." });
+      }
+      start.remove();
+      const apply = actions.createEl("button", { text: "\uD654\uC790 \uD45C\uAE30 \uC801\uC6A9", type: "button", cls: "mod-cta" });
+      const selections = blocks.map((block) => {
+        const row = preview.createDiv({ cls: "meetnote-speaker-preview-row" });
+        row.createEl("p", { text: `${block.time} \xB7 ${block.label}` });
+        if (block.text) row.createEl("p", { text: block.text });
+        const select = row.createEl("select", { attr: { "aria-label": `${block.time} \uD654\uC790 \uD45C\uAE30` } });
+        select.createEl("option", { text: "\uD604\uC7AC \uD45C\uAE30 \uC720\uC9C0", value: "" });
+        for (const [speaker, name] of names) {
+          const index = speakers.indexOf(speaker) + 1;
+          const caption = safeRegisteredName(result.registered_names[speaker]) ? `\uD654\uC790${index} \xB7 ${name} (\uB4F1\uB85D \uD654\uC790)` : name;
+          select.createEl("option", { text: caption, value: speaker });
+        }
+        select.value = suggestSpeaker(block, result.segments, wallClock);
+        return select;
+      });
+      const chosenLabels = () => selections.map((select) => names.get(select.value) ?? "");
+      const updateApply = () => {
+        apply.disabled = !chosenLabels().some((label, index) => label && label !== blocks[index].label);
+      };
+      preview.onchange = updateApply;
+      updateApply();
+      apply.onclick = async () => {
+        apply.disabled = true;
+        try {
+          const nextContent = replaceTranscriptLabels(snapshot, blocks, chosenLabels());
+          await this.app.vault.process(this.file, (current) => {
+            if (current !== snapshot || this.file.path !== path) {
+              throw new Error("\uBBF8\uB9AC\uBCF4\uAE30\uB97C \uC5F0 \uB4A4 \uD68C\uC758\uB85D\uC774 \uBC14\uB00C\uC5C8\uC2B5\uB2C8\uB2E4. \uB2E4\uC2DC \uC7AC\uBD84\uC11D\uD574 \uC8FC\uC138\uC694.");
+            }
+            return nextContent;
+          });
+          this.close();
+          new import_obsidian4.Notice("\uD68C\uC758\uB85D\uC758 \uD654\uC790 \uD45C\uAE30\uB97C \uC801\uC6A9\uD588\uC2B5\uB2C8\uB2E4.");
+        } catch (error) {
+          status.setText(error instanceof Error ? error.message : "\uD68C\uC758\uB85D\uC744 \uC800\uC7A5\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
+          updateApply();
+        }
+      };
+    } catch (error) {
+      if (!signal.aborted) {
+        status.setText(error instanceof Error ? error.message : "\uD654\uC790 \uC7AC\uBD84\uC11D\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4.");
+        start.disabled = false;
+        countInput.disabled = false;
+      }
+    }
+  }
+};
+
+// plugin/src/side-panel.ts
 var SIDE_PANEL_VIEW_TYPE = "meetnote-side-panel";
-var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
+var MeetNoteSidePanel = class extends import_obsidian5.ItemView {
   constructor(leaf, plugin) {
     super(leaf);
     this.refreshInterval = null;
@@ -1378,12 +1551,11 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
     // processRecording finally에서 다음 항목을 자동으로 꺼내 처리한다.
     this.processingQueue = [];
     this.serverProcess = null;
-    this.selectedWavPath = "";
-    // WAV path for speaker mapping context
     this.renderedWavPath = "";
     // 현재 DOM 이 그려진 시점의 회의 — 입력 draft 주인 판정용
-    this.selectedDocName = "";
-    // Document name for display
+    this.activeDocument = null;
+    this.documentRevision = 0;
+    this.rerenderForDocument = false;
     this.cachedNames = [];
     // Auto-suggest names from vault
     this.nameEmailMap = {};
@@ -1404,10 +1576,21 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
     return "mic";
   }
   async onOpen() {
+    this.activeDocument = this.app.workspace.getActiveFile();
+    this.registerEvent(this.app.workspace.on("file-open", (file) => {
+      if (file === this.activeDocument) return;
+      this.activeDocument = file;
+      this.documentRevision++;
+      this.containerEl.querySelector(".meetnote-active-participants")?.remove();
+      if (this.rendering) this.rerenderForDocument = true;
+      else void this.render();
+    }));
     await this.render();
   }
   async onClose() {
     this.clearHeaderRefresh();
+    this.documentRevision++;
+    this.rerenderForDocument = false;
   }
   clearHeaderRefresh() {
     if (this.headerRefreshInterval !== null) {
@@ -1421,10 +1604,17 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
     try {
       const draftOwner = this.renderedWavPath;
       const drafts = this.captureInputDrafts();
-      await this._doRender();
-      if (this.renderedWavPath === draftOwner) this.restoreInputDrafts(drafts);
+      const revision = this.documentRevision;
+      await this._doRender(this.activeDocument, revision);
+      if (revision === this.documentRevision && this.renderedWavPath === draftOwner) {
+        this.restoreInputDrafts(drafts);
+      }
     } finally {
       this.rendering = false;
+      if (this.rerenderForDocument) {
+        this.rerenderForDocument = false;
+        void this.render();
+      }
     }
   }
   /**
@@ -1483,8 +1673,8 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
       }
     }
   }
-  async _doRender() {
-    this.renderedWavPath = this.selectedWavPath;
+  async _doRender(activeFile, revision) {
+    this.renderedWavPath = "";
     const container = this.containerEl.children[1];
     container.empty();
     container.addClass("meetnote-side-panel");
@@ -1492,7 +1682,7 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
     const headerRow = headerSection.createDiv({ cls: "meetnote-panel-header" });
     const titleEl = headerRow.createEl("span", { cls: "meetnote-panel-title" });
     const logoIcon = titleEl.createEl("span", { cls: "meetnote-logo-icon" });
-    (0, import_obsidian4.setIcon)(logoIcon, "mic");
+    (0, import_obsidian5.setIcon)(logoIcon, "mic");
     titleEl.createEl("span", { text: " MeetNote " });
     titleEl.createEl("span", { text: `v${this.plugin.manifest.version}`, cls: "meetnote-version" });
     const headerRight = headerRow.createDiv({ cls: "meetnote-header-right" });
@@ -1520,7 +1710,7 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
         cls: "meetnote-header-btn",
         attr: { title: isRecording ? "\uB179\uC74C \uC911\uC9C0" : "\uB179\uC74C \uC2DC\uC791" }
       });
-      (0, import_obsidian4.setIcon)(recBtn, isRecording ? "square" : "mic");
+      (0, import_obsidian5.setIcon)(recBtn, isRecording ? "square" : "mic");
       recBtn.addEventListener("click", () => {
         if (isRecording) this.plugin.stopRecording();
         else this.plugin.startRecording();
@@ -1532,7 +1722,7 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
         cls: "meetnote-header-btn",
         attr: { title: this.plugin.isPaused ? "\uB179\uC74C \uC7AC\uAC1C" : "\uB179\uC74C \uC77C\uC2DC\uC911\uC9C0" }
       });
-      (0, import_obsidian4.setIcon)(pauseBtn, this.plugin.isPaused ? "play" : "pause");
+      (0, import_obsidian5.setIcon)(pauseBtn, this.plugin.isPaused ? "play" : "pause");
       pauseBtn.addEventListener("click", () => {
         if (this.plugin.isPaused) {
           this.plugin.resumeRecording();
@@ -1556,12 +1746,12 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
       });
     }
     const dashBtn = headerActions.createEl("button", { cls: "meetnote-header-btn", attr: { title: "\uD68C\uC758 \uB300\uC2DC\uBCF4\uB4DC" } });
-    (0, import_obsidian4.setIcon)(dashBtn, "bar-chart-2");
+    (0, import_obsidian5.setIcon)(dashBtn, "bar-chart-2");
     dashBtn.addEventListener("click", () => {
       this.plugin.generateDashboard();
     });
     const refreshBtn = headerActions.createEl("button", { cls: "meetnote-header-btn", attr: { title: "\uC0C8\uB85C\uACE0\uCE68" } });
-    (0, import_obsidian4.setIcon)(refreshBtn, "refresh-cw");
+    (0, import_obsidian5.setIcon)(refreshBtn, "refresh-cw");
     refreshBtn.addEventListener("click", () => this.render());
     if (serverOnline && ssoEnabled && !ssoLoggedIn) {
       const loginPrompt = container.createDiv({ cls: "meetnote-login-prompt" });
@@ -1649,7 +1839,7 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
       if (recordings.length === 0) {
         const emptyGuide = pendingContent.createDiv({ cls: "meetnote-empty-guide" });
         const guideBtn = emptyGuide.createEl("button", { cls: "meetnote-guide-btn" });
-        (0, import_obsidian4.setIcon)(guideBtn, "mic");
+        (0, import_obsidian5.setIcon)(guideBtn, "mic");
         guideBtn.appendText(" \uB179\uC74C\uC744 \uC2DC\uC791\uD574\uBCF4\uC138\uC694");
         guideBtn.addEventListener("click", () => {
           this.plugin.startRecording();
@@ -1706,10 +1896,10 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
                       await this.app.vault.delete(file);
                     }
                   }
-                  new import_obsidian4.Notice(`${docName} \uC0AD\uC81C \uC644\uB8CC`);
+                  new import_obsidian5.Notice(`${docName} \uC0AD\uC81C \uC644\uB8CC`);
                   await this.render();
                 } catch {
-                  new import_obsidian4.Notice("\uC0AD\uC81C \uC2E4\uD328");
+                  new import_obsidian5.Notice("\uC0AD\uC81C \uC2E4\uD328");
                 }
               }
             );
@@ -1721,11 +1911,13 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
       }
     } catch (err) {
     }
+    let activeRecording;
     try {
       const userId = this.plugin.settings.emailFromAddress;
       const allResp = await this.api(`/recordings/all?user_id=${encodeURIComponent(userId)}`);
       const allRecs = allResp.recordings || [];
       const completed = allRecs.filter((r) => r.processed).sort((a, b) => b.created - a.created);
+      activeRecording = completed.find((recording) => recording.document_path === activeFile?.path);
       if (userId) {
         try {
           const unfilteredResp = await this.api(`/recordings/all`);
@@ -1760,16 +1952,30 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
           const btnGroup = item.createDiv({ cls: "meetnote-btn-group" });
           const mapBtn = btnGroup.createEl("button", { text: "\uCC38\uC11D\uC790", cls: "meetnote-process-btn" });
           mapBtn.addEventListener("click", async () => {
-            this.selectedWavPath = rec.path;
-            this.selectedDocName = rec.document_name || rec.filename;
-            const docPath = rec.document_path || "";
-            if (docPath) {
-              const file = this.app.vault.getAbstractFileByPath(docPath);
-              if (file) {
-                await this.app.workspace.getLeaf().openFile(file);
-              }
-            }
+            this.collapsedSections.delete("speakers");
+            await this.openRecordingDocument(rec);
             await this.render();
+          });
+          const reanalyzeBtn = btnGroup.createEl("button", { text: "\uD654\uC790 \uC7AC\uBD84\uC11D", cls: "meetnote-edit-btn" });
+          reanalyzeBtn.addEventListener("click", () => {
+            const file = this.app.vault.getAbstractFileByPath(rec.document_path || "");
+            if (!(file instanceof import_obsidian5.TFile)) {
+              new import_obsidian5.Notice("\uC774 \uB179\uC74C\uC5D0 \uC5F0\uACB0\uB41C \uD68C\uC758\uB85D\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
+              return;
+            }
+            new SpeakerReanalysisModal(this.app, file, async (count, signal) => {
+              const response = await this.plugin.authFetch(`${this.getHttpBaseUrl()}/recordings/speaker-preview`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ wav_path: rec.path, speaker_count: count }),
+                signal
+              });
+              const result = await response.json().catch(() => ({}));
+              if (result?.ok !== true) {
+                throw new Error(typeof result?.detail === "string" ? result.detail : "\uD654\uC790 \uC7AC\uBD84\uC11D\uC744 \uC2DC\uC791\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4. \uC11C\uBC84\uC640 \uB179\uC74C \uC0C1\uD0DC\uB97C \uD655\uC778\uD574 \uC8FC\uC138\uC694.");
+              }
+              return result;
+            }).open();
           });
           const requeueBtn = btnGroup.createEl("button", { text: "\uC7AC\uCC98\uB9AC", cls: "meetnote-edit-btn" });
           requeueBtn.addEventListener("click", () => {
@@ -1782,10 +1988,10 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
                     method: "POST",
                     body: { wav_path: rec.path }
                   });
-                  new import_obsidian4.Notice("\uB300\uAE30 \uC911\uC73C\uB85C \uC774\uB3D9\uB428");
+                  new import_obsidian5.Notice("\uB300\uAE30 \uC911\uC73C\uB85C \uC774\uB3D9\uB428");
                   await this.render();
                 } catch {
-                  new import_obsidian4.Notice("\uC774\uB3D9 \uC2E4\uD328");
+                  new import_obsidian5.Notice("\uC774\uB3D9 \uC2E4\uD328");
                 }
               }
             );
@@ -1801,30 +2007,23 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
       }
     } catch {
     }
-    if (this.selectedWavPath) {
-      try {
-        const checkResp = await this.api(`/recordings/all`);
-        const exists = (checkResp.recordings || []).some((r) => r.path === this.selectedWavPath);
-        if (!exists) {
-          this.selectedWavPath = "";
-          this.selectedDocName = "";
-        }
-      } catch {
-      }
-    }
-    if (this.selectedWavPath) {
-      const speakerContent = this.createCollapsibleSection(container, "speakers", "\uD68C\uC758 \uCC38\uC11D\uC790");
+    if (activeFile && activeRecording && activeRecording.document_path === activeFile.path && revision === this.documentRevision) {
+      const docPath = activeFile.path;
+      const wavPath = activeRecording.path;
+      const wavParam = `?wav_path=${encodeURIComponent(wavPath)}`;
       if (this.cachedNames.length === 0) {
         this.cachedNames = await this.loadSuggestNames();
       }
       try {
-        {
-          if (this.selectedDocName) {
-            speakerContent.createEl("div", { text: `\u{1F4CB} ${this.selectedDocName}`, cls: "meetnote-speaker-context" });
-          }
-          const wavParam = `?wav_path=${encodeURIComponent(this.selectedWavPath)}`;
-          const lastResp = await this.api(`/speakers/last-meeting${wavParam}`);
-          const lastMeeting = lastResp;
+        const [lastMeeting, manualResp] = await Promise.all([
+          this.api(`/speakers/last-meeting${wavParam}`),
+          this.api(`/participants/manual${wavParam}`).catch(() => ({}))
+        ]);
+        if (revision === this.documentRevision && activeFile.path === docPath) {
+          const section = container.createDiv({ cls: "meetnote-active-participants" });
+          const speakerContent = this.createCollapsibleSection(section, "speakers", "\uD68C\uC758 \uCC38\uC11D\uC790");
+          speakerContent.createEl("div", { text: activeFile.basename, cls: "meetnote-speaker-context" });
+          this.renderedWavPath = wavPath;
           const speakerInputs = [];
           const rawEmailMap = lastMeeting.speaker_email_map || {};
           const speakerEmailMap = {};
@@ -1883,38 +2082,34 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
               );
               if (emptyInputs.length > 0) {
                 const names = emptyInputs.map((s) => s.currentName).join(", ");
-                new import_obsidian4.Notice(`${names}\uC758 \uC774\uB984\uC744 \uC785\uB825\uD574\uC8FC\uC138\uC694.`);
+                new import_obsidian5.Notice(`${names}\uC758 \uC774\uB984\uC744 \uC785\uB825\uD574\uC8FC\uC138\uC694.`);
                 emptyInputs[0].nameInput.focus();
                 return;
               }
-              const wavPath = lastMeeting.wav_path || this.selectedWavPath || "";
-              let count = 0;
+              const replacements = /* @__PURE__ */ new Map();
               for (const { label, currentName, nameInput, emailInput } of speakerInputs) {
                 const newName = nameInput.value.trim();
                 if (!newName || newName === currentName) continue;
                 try {
-                  if (currentName.startsWith("\uD654\uC790")) {
-                    await this.api("/speakers/register", { method: "POST", body: { speaker_label: label, name: newName, email: emailInput.value.trim(), wav_path: wavPath } });
-                  } else {
-                    await this.api("/speakers/reassign", { method: "POST", body: { wav_path: wavPath, speaker_label: label, old_name: currentName, new_name: newName, new_email: emailInput.value.trim() } });
-                  }
-                  count++;
+                  const response = currentName.startsWith("\uD654\uC790") ? await this.api("/speakers/register", { method: "POST", body: { speaker_label: label, name: newName, email: emailInput.value.trim(), wav_path: wavPath } }) : await this.api("/speakers/reassign", { method: "POST", body: { wav_path: wavPath, speaker_label: label, old_name: currentName, new_name: newName, new_email: emailInput.value.trim() } });
+                  if (!response.ok) continue;
+                  replacements.set(label, newName);
+                  replacements.set(currentName, newName);
                 } catch {
                 }
               }
-              if (count > 0) {
-                await this.sweepSpeakerLabelsInDocument(speakerInputs);
-                await this.updateDocumentParticipants();
-                new import_obsidian4.Notice(`${count}\uBA85 \uCC98\uB9AC \uC644\uB8CC!`);
+              if (replacements.size > 0) {
+                await this.sweepSpeakerLabelsInDocument(activeFile, replacements);
+                await this.updateDocumentParticipants(activeFile, wavPath);
+                new import_obsidian5.Notice("\uC74C\uC131 \uCC38\uC11D\uC790 \uC815\uBCF4\uB97C \uC800\uC7A5\uD588\uC2B5\uB2C8\uB2E4.");
                 await this.render();
               } else {
-                new import_obsidian4.Notice("\uBCC0\uACBD\uD560 \uC774\uB984\uC744 \uC785\uB825\uD558\uC138\uC694.");
+                new import_obsidian5.Notice("\uBCC0\uACBD\uD560 \uC774\uB984\uC744 \uC785\uB825\uD558\uC138\uC694.");
               }
             });
           }
           speakerContent.createEl("div", { text: "\u{1F464} \uC218\uB3D9 \uCD94\uAC00", cls: "meetnote-subsection" });
           try {
-            const manualResp = await this.api(`/participants/manual?wav_path=${encodeURIComponent(this.selectedWavPath)}`);
             const manualList = manualResp.participants || [];
             for (const p of manualList) {
               const row = speakerContent.createDiv({ cls: "meetnote-participant-row" });
@@ -1931,9 +2126,9 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
               const actionCol = row.createDiv({ cls: "meetnote-participant-action" });
               const removeBtn = actionCol.createEl("button", { text: "\uC0AD\uC81C", cls: "meetnote-delete-btn" });
               removeBtn.addEventListener("click", async () => {
-                await this.api("/participants/remove", { method: "POST", body: { wav_path: this.selectedWavPath, name: p.name } });
-                await this.updateDocumentParticipants();
-                new import_obsidian4.Notice(`${p.name} \uC81C\uAC70\uB428`);
+                await this.api("/participants/remove", { method: "POST", body: { wav_path: wavPath, name: p.name } });
+                await this.updateDocumentParticipants(activeFile, wavPath);
+                new import_obsidian5.Notice(`${p.name} \uC81C\uAC70\uB428`);
                 await this.render();
               });
             }
@@ -1948,16 +2143,16 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
           addBtn.addEventListener("click", async () => {
             const name = addInput.value.trim();
             if (!name) {
-              new import_obsidian4.Notice("\uC774\uB984\uC744 \uC785\uB825\uD558\uC138\uC694.");
+              new import_obsidian5.Notice("\uC774\uB984\uC744 \uC785\uB825\uD558\uC138\uC694.");
               return;
             }
-            const resp = await this.api("/participants/add", { method: "POST", body: { wav_path: this.selectedWavPath, name, email: addEmailInput.value.trim() } });
+            const resp = await this.api("/participants/add", { method: "POST", body: { wav_path: wavPath, name, email: addEmailInput.value.trim() } });
             if (resp.ok) {
-              await this.updateDocumentParticipants();
-              new import_obsidian4.Notice(`${name} \uCD94\uAC00\uB428`);
+              await this.updateDocumentParticipants(activeFile, wavPath);
+              new import_obsidian5.Notice(`${name} \uCD94\uAC00\uB428`);
               await this.render();
             } else {
-              new import_obsidian4.Notice(resp.message || "\uCD94\uAC00 \uC2E4\uD328");
+              new import_obsidian5.Notice(resp.message || "\uCD94\uAC00 \uC2E4\uD328");
             }
           });
           if (emailCheckboxes.length > 0) {
@@ -1966,33 +2161,23 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
             emailBtn.addEventListener("click", async () => {
               const selected = emailCheckboxes.filter((c) => c.checkbox.checked).map((c) => c.email);
               if (selected.length === 0) {
-                new import_obsidian4.Notice("\uC804\uC1A1\uD560 \uCC38\uC11D\uC790\uB97C \uC120\uD0DD\uD558\uC138\uC694.");
+                new import_obsidian5.Notice("\uC804\uC1A1\uD560 \uCC38\uC11D\uC790\uB97C \uC120\uD0DD\uD558\uC138\uC694.");
                 return;
               }
               const fromAddress = this.plugin.settings.emailFromAddress;
               if (!fromAddress) {
-                new import_obsidian4.Notice("\uC124\uC815\uC5D0\uC11C \uBC1C\uC2E0\uC790 \uC774\uBA54\uC77C\uC744 \uC785\uB825\uD558\uC138\uC694.");
+                new import_obsidian5.Notice("\uC124\uC815\uC5D0\uC11C \uBC1C\uC2E0\uC790 \uC774\uBA54\uC77C\uC744 \uC785\uB825\uD558\uC138\uC694.");
                 return;
               }
-              const docPath = await this.getSelectedDocPath();
-              if (!docPath) {
-                new import_obsidian4.Notice("\uBB38\uC11C \uACBD\uB85C\uB97C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
-                return;
-              }
-              const file = this.app.vault.getAbstractFileByPath(docPath);
-              if (!file) {
-                new import_obsidian4.Notice("\uBB38\uC11C\uB97C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
-                return;
-              }
-              const content = await this.app.vault.read(file);
+              const content = await this.app.vault.read(activeFile);
               const meetnoteMatch = content.match(/<!-- meetnote-start -->\s*\n([\s\S]*?)(?=## 녹취록|<!-- meetnote-end -->)/);
               const emailBody = meetnoteMatch ? meetnoteMatch[1].trim() : content.slice(0, 3e3);
-              const docName = file.basename;
+              const docName = activeFile.basename;
               emailBtn.setText("\uC804\uC1A1 \uC911...");
               emailBtn.setAttribute("disabled", "true");
               try {
                 const vaultBasePath = this.app.vault.adapter?.basePath || "";
-                const vaultFilePath = vaultBasePath ? `${vaultBasePath}/${docPath}` : "";
+                const vaultFilePath = vaultBasePath ? `${vaultBasePath}/${activeFile.path}` : "";
                 const resp = await this.api("/email/send", {
                   method: "POST",
                   body: {
@@ -2005,12 +2190,12 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
                   }
                 });
                 if (resp.ok) {
-                  new import_obsidian4.Notice(`${resp.sent.length}\uBA85\uC5D0\uAC8C \uC804\uC1A1 \uC644\uB8CC!`);
+                  new import_obsidian5.Notice(`${resp.sent.length}\uBA85\uC5D0\uAC8C \uC804\uC1A1 \uC644\uB8CC!`);
                 } else {
-                  new import_obsidian4.Notice(`\uC804\uC1A1 \uC2E4\uD328: ${resp.failed?.length || 0}\uBA85`);
+                  new import_obsidian5.Notice(`\uC804\uC1A1 \uC2E4\uD328: ${resp.failed?.length || 0}\uBA85`);
                 }
               } catch {
-                new import_obsidian4.Notice("\uC804\uC1A1 \uC2E4\uD328: \uC11C\uBC84 \uC624\uB958");
+                new import_obsidian5.Notice("\uC804\uC1A1 \uC2E4\uD328: \uC11C\uBC84 \uC624\uB958");
               } finally {
                 emailBtn.setText("\u{1F4E7} \uC120\uD0DD\uD55C \uCC38\uC11D\uC790\uC5D0\uAC8C \uD68C\uC758\uB85D \uC804\uC1A1");
                 emailBtn.removeAttribute("disabled");
@@ -2064,15 +2249,15 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
             saveBtn.addEventListener("click", async () => {
               const newName = nameInput.value.trim();
               if (!newName) {
-                new import_obsidian4.Notice("\uC774\uB984\uC744 \uC785\uB825\uD558\uC138\uC694.");
+                new import_obsidian5.Notice("\uC774\uB984\uC744 \uC785\uB825\uD558\uC138\uC694.");
                 return;
               }
               try {
                 await this.api(`/speakers/${s.id}`, { method: "PUT", body: { name: newName, email: emailInput.value.trim() } });
-                new import_obsidian4.Notice(`${newName} \uC218\uC815 \uC644\uB8CC`);
+                new import_obsidian5.Notice(`${newName} \uC218\uC815 \uC644\uB8CC`);
                 await this.render();
               } catch {
-                new import_obsidian4.Notice("\uC218\uC815 \uC2E4\uD328");
+                new import_obsidian5.Notice("\uC218\uC815 \uC2E4\uD328");
               }
             });
             const cancelBtn = btnCol.createEl("button", { text: "\uCDE8\uC18C", cls: "meetnote-delete-btn" });
@@ -2086,10 +2271,10 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
               async () => {
                 try {
                   await this.api(`/speakers/${s.id}`, { method: "DELETE" });
-                  new import_obsidian4.Notice(`${s.name} \uC0AD\uC81C\uB428`);
+                  new import_obsidian5.Notice(`${s.name} \uC0AD\uC81C\uB428`);
                   await this.render();
                 } catch {
-                  new import_obsidian4.Notice("\uC0AD\uC81C \uC2E4\uD328");
+                  new import_obsidian5.Notice("\uC0AD\uC81C \uC2E4\uD328");
                 }
               }
             );
@@ -2148,12 +2333,12 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
   }
   async processRecording(rec, btn) {
     if (this.processingQueue.some((q) => q.path === rec.path)) {
-      new import_obsidian4.Notice("\uC774\uBBF8 \uB300\uAE30\uC5F4\uC5D0 \uC788\uC2B5\uB2C8\uB2E4.");
+      new import_obsidian5.Notice("\uC774\uBBF8 \uB300\uAE30\uC5F4\uC5D0 \uC788\uC2B5\uB2C8\uB2E4.");
       return;
     }
     if (this.processing) {
       this.processingQueue.push(rec);
-      new import_obsidian4.Notice(
+      new import_obsidian5.Notice(
         `\uB300\uAE30\uC5F4 \uCD94\uAC00: ${rec.document_name || rec.filename} (${this.processingQueue.length}\uBC88\uC9F8)`
       );
       await this.render();
@@ -2170,7 +2355,7 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
     if (!vaultFilePath) {
       const activeFile = this.app.workspace.getActiveFile();
       if (!activeFile || activeFile.extension !== "md") {
-        new import_obsidian4.Notice("\uD68C\uC758\uB85D\uC744 \uC791\uC131\uD560 \uB9C8\uD06C\uB2E4\uC6B4 \uBB38\uC11C\uB97C \uBA3C\uC800 \uC5F4\uC5B4\uC8FC\uC138\uC694.");
+        new import_obsidian5.Notice("\uD68C\uC758\uB85D\uC744 \uC791\uC131\uD560 \uB9C8\uD06C\uB2E4\uC6B4 \uBB38\uC11C\uB97C \uBA3C\uC800 \uC5F4\uC5B4\uC8FC\uC138\uC694.");
         return;
       }
       const adapter = this.app.vault.adapter;
@@ -2178,12 +2363,13 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
     }
     btn.setText("\uCC98\uB9AC \uC911...");
     btn.setAttribute("disabled", "true");
+    const documentRevision = this.documentRevision;
     this.processing = true;
     this.processingDocName = rec.document_name || rec.filename;
     await this.render();
     const docName = this.processingDocName;
     const estMinutes = Math.ceil(rec.duration_minutes * 0.2 + 3);
-    new import_obsidian4.Notice(`\uCC98\uB9AC \uC2DC\uC791: ${docName} (\uC608\uC0C1 ~${estMinutes}\uBD84)`);
+    new import_obsidian5.Notice(`\uCC98\uB9AC \uC2DC\uC791: ${docName} (\uC608\uC0C1 ~${estMinutes}\uBD84)`);
     this.plugin.statusBar.setProgress("\uC900\uBE44 \uC911", 0);
     const progressTimer = setInterval(async () => {
       try {
@@ -2249,20 +2435,20 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
             } catch (err) {
               console.error("[MeetNote] Related meetings link failed:", err);
             }
-            await this.app.workspace.getLeaf().openFile(file);
+            if (documentRevision === this.documentRevision) {
+              await this.app.workspace.getLeaf().openFile(file);
+            }
           }
         }
         const parts = [`\uCC98\uB9AC \uC644\uB8CC! (${elapsedStr})`, `${resp.segments}\uAC1C \uC138\uADF8\uBA3C\uD2B8`];
         if (hasSummary) parts.push("\uC694\uC57D \uD3EC\uD568");
         if (linkedCount > 0) parts.push(`${linkedCount}\uAC1C \uC5F0\uAD00 \uD68C\uC758 \uB9C1\uD06C`);
-        new import_obsidian4.Notice(parts.join("\n"), 8e3);
-        this.selectedWavPath = rec.path;
-        this.selectedDocName = rec.document_name || rec.filename;
+        new import_obsidian5.Notice(parts.join("\n"), 8e3);
       } else {
-        new import_obsidian4.Notice(`\uCC98\uB9AC \uC2E4\uD328: ${resp.message}`, 1e4);
+        new import_obsidian5.Notice(`\uCC98\uB9AC \uC2E4\uD328: ${resp.message}`, 1e4);
       }
     } catch (err) {
-      new import_obsidian4.Notice("\uCC98\uB9AC \uC2E4\uD328: \uC11C\uBC84 \uC624\uB958\n\uB2E4\uC2DC \uC2DC\uB3C4\uD574\uC8FC\uC138\uC694.", 1e4);
+      new import_obsidian5.Notice("\uCC98\uB9AC \uC2E4\uD328: \uC11C\uBC84 \uC624\uB958\n\uB2E4\uC2DC \uC2DC\uB3C4\uD574\uC8FC\uC138\uC694.", 1e4);
     } finally {
       clearInterval(progressTimer);
       this.plugin.statusBar.setIdle();
@@ -2300,18 +2486,18 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
   async resummarizeFromDocument(rec, btn) {
     const docPath = rec.document_path || "";
     if (!docPath) {
-      new import_obsidian4.Notice("\uC774 \uB179\uC74C\uC5D0 \uC5F0\uACB0\uB41C \uD68C\uC758\uB85D\uC774 \uC5C6\uC2B5\uB2C8\uB2E4.", 5e3);
+      new import_obsidian5.Notice("\uC774 \uB179\uC74C\uC5D0 \uC5F0\uACB0\uB41C \uD68C\uC758\uB85D\uC774 \uC5C6\uC2B5\uB2C8\uB2E4.", 5e3);
       return;
     }
     const file = this.app.vault.getAbstractFileByPath(docPath);
     if (!file) {
-      new import_obsidian4.Notice(`\uD68C\uC758\uB85D \uD30C\uC77C\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4: ${docPath}`, 6e3);
+      new import_obsidian5.Notice(`\uD68C\uC758\uB85D \uD30C\uC77C\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4: ${docPath}`, 6e3);
       return;
     }
     const content = await this.app.vault.read(file);
     const segments = this.parseTranscriptSegments(content);
     if (segments.length === 0) {
-      new import_obsidian4.Notice("\uB179\uCDE8\uB85D\uC5D0\uC11C segments\uB97C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4. '## \uB179\uCDE8\uB85D' \uC139\uC158 \uD615\uC2DD\uC744 \uD655\uC778\uD574\uC8FC\uC138\uC694.", 8e3);
+      new import_obsidian5.Notice("\uB179\uCDE8\uB85D\uC5D0\uC11C segments\uB97C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4. '## \uB179\uCDE8\uB85D' \uC139\uC158 \uD615\uC2DD\uC744 \uD655\uC778\uD574\uC8FC\uC138\uC694.", 8e3);
       return;
     }
     const originalText = btn.textContent || "\uC694\uC57D \uC7AC\uC0DD\uC131";
@@ -2321,11 +2507,11 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
       const result = await summarize(segments);
       const applied = await applySummaryToVault(this.app, file, result);
       if (applied.ok) {
-        new import_obsidian4.Notice("\uC694\uC57D\uC774 \uC7AC\uC0DD\uC131\uB410\uC2B5\uB2C8\uB2E4.", 5e3);
+        new import_obsidian5.Notice("\uC694\uC57D\uC774 \uC7AC\uC0DD\uC131\uB410\uC2B5\uB2C8\uB2E4.", 5e3);
       }
     } catch (err) {
       console.error("[MeetNote] Resummarize failed:", err);
-      new import_obsidian4.Notice("\uC694\uC57D \uC7AC\uC0DD\uC131 \uC911 \uC624\uB958\uAC00 \uBC1C\uC0DD\uD588\uC2B5\uB2C8\uB2E4.", 8e3);
+      new import_obsidian5.Notice("\uC694\uC57D \uC7AC\uC0DD\uC131 \uC911 \uC624\uB958\uAC00 \uBC1C\uC0DD\uD588\uC2B5\uB2C8\uB2E4.", 8e3);
     } finally {
       btn.setText(originalText);
       btn.removeAttribute("disabled");
@@ -2359,13 +2545,13 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
   async openRecordingDocument(rec) {
     const docPath = rec.document_path || "";
     if (!docPath) {
-      new import_obsidian4.Notice("\uC774 \uB179\uC74C\uC5D0 \uC5F0\uACB0\uB41C \uD68C\uC758\uB85D \uBB38\uC11C\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4.", 5e3);
+      new import_obsidian5.Notice("\uC774 \uB179\uC74C\uC5D0 \uC5F0\uACB0\uB41C \uD68C\uC758\uB85D \uBB38\uC11C\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4.", 5e3);
       await this.render();
       return;
     }
     const file = this.app.vault.getAbstractFileByPath(docPath);
     if (!file) {
-      new import_obsidian4.Notice(`\uD68C\uC758\uB85D \uD30C\uC77C\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4: ${docPath}`, 6e3);
+      new import_obsidian5.Notice(`\uD68C\uC758\uB85D \uD30C\uC77C\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4: ${docPath}`, 6e3);
       await this.render();
       return;
     }
@@ -2495,52 +2681,32 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
   getHttpBaseUrl() {
     return this.plugin.settings.serverUrl.replace(/^ws(s?):\/\//, "http$1://").replace(/\/ws\/?$/, "").replace(/\/$/, "");
   }
-  /**
-   * Batch save 후, 문서에 남아있는 "화자N" 라벨을 등록된 실명으로 일괄 치환.
-   *
-   * 서버의 update_document_speaker는 meta speaker_map 기준으로 old/new를 판단하는데,
-   * DB 매칭 결과로 meta에 이미 실명이 들어간 경우 old==new → skip되어 문서의
-   * "화자N"이 그대로 남는다. 이를 플러그인에서 직접 보정.
-   */
-  async sweepSpeakerLabelsInDocument(speakerInputs) {
-    const docPath = await this.getSelectedDocPath();
-    if (!docPath) return;
-    const file = this.app.vault.getAbstractFileByPath(docPath);
-    if (!file) return;
+  /** Apply explicit participant renames to generated meeting content. */
+  async sweepSpeakerLabelsInDocument(file, replacements) {
     try {
       await this.app.vault.process(file, (content) => {
-        let updated = content;
-        const labelToName = /* @__PURE__ */ new Map();
-        speakerInputs.forEach((s, idx) => {
-          const newName = s.nameInput.value.trim();
-          if (!newName) return;
-          labelToName.set(`\uD654\uC790${idx + 1}`, newName);
-          labelToName.set(s.label, newName);
-          labelToName.set(s.currentName, newName);
-        });
-        for (const [pat, name] of labelToName) {
-          if (pat === name) continue;
-          const escaped = pat.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-          const re = new RegExp(escaped + "(?!\\d)", "g");
-          updated = updated.replace(re, name);
-        }
-        return updated;
+        const { blocks } = readTranscript(content);
+        const labels = blocks.map((block) => replacements.get(block.label) ?? "");
+        const updated = replaceTranscriptLabels(content, blocks, labels);
+        const start = updated.indexOf("<!-- meetnote-start -->");
+        const end = updated.indexOf("\n## \uB179\uCDE8\uB85D", start);
+        if (start < 0 || end < 0) return updated;
+        const escaped = [...replacements.keys()].sort((a, b) => b.length - a.length).map((label) => label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+        const pattern = new RegExp(`(?:${escaped.join("|")})(?!\\d)`, "g");
+        const summary = updated.slice(start, end).replace(pattern, (label) => replacements.get(label) ?? label);
+        return updated.slice(0, start) + summary + updated.slice(end);
       });
     } catch (err) {
       console.error("[MeetNote] sweepSpeakerLabelsInDocument failed:", err);
     }
   }
   /** Update document's participants list from meta (auto + manual) */
-  async updateDocumentParticipants() {
-    const docPath = await this.getSelectedDocPath();
-    if (!docPath) return;
-    const file = this.app.vault.getAbstractFileByPath(docPath);
-    if (!file) return;
+  async updateDocumentParticipants(file, wavPath) {
     try {
-      const wavParam = `?wav_path=${encodeURIComponent(this.selectedWavPath)}`;
+      const wavParam = `?wav_path=${encodeURIComponent(wavPath)}`;
       const lastResp = await this.api(`/speakers/last-meeting${wavParam}`);
       const autoNames = Object.values(lastResp.speaker_map || {});
-      const manualResp = await this.api(`/participants/manual?wav_path=${encodeURIComponent(this.selectedWavPath)}`);
+      const manualResp = await this.api(`/participants/manual?wav_path=${encodeURIComponent(wavPath)}`);
       const manualNames = (manualResp.participants || []).map((p) => p.name);
       const allParticipants = [.../* @__PURE__ */ new Set([...autoNames, ...manualNames])];
       await this.app.vault.process(file, (content) => {
@@ -2627,38 +2793,6 @@ ${partLines}
       }, 200);
     });
   }
-  /** Replace speaker names in the linked document */
-  async updateDocumentSpeakers(replacements) {
-    const docPath = await this.getSelectedDocPath();
-    if (!docPath) return;
-    const file = this.app.vault.getAbstractFileByPath(docPath);
-    if (!file) return;
-    try {
-      await this.app.vault.process(file, (content) => {
-        let updated = content;
-        for (const { from, to } of replacements) {
-          updated = updated.replace(new RegExp(`\\*\\*${from}\\*\\*`, "g"), `**${to}**`);
-          updated = updated.replace(new RegExp(`> ${from} `, "g"), `> ${to} `);
-          updated = updated.replace(new RegExp(`${from}(,|\\s|\\()`, "g"), `${to}$1`);
-        }
-        return updated;
-      });
-    } catch (err) {
-      console.error("[MeetNote] Failed to update document speakers:", err);
-    }
-  }
-  /** Get document path for the selected recording */
-  async getSelectedDocPath() {
-    if (!this.selectedWavPath) return "";
-    try {
-      const resp = await this.api(`/speakers/last-meeting?wav_path=${encodeURIComponent(this.selectedWavPath)}`);
-      const allResp = await this.api(`/recordings/all?user_id=${encodeURIComponent(this.plugin.settings.emailFromAddress)}`);
-      const rec = (allResp.recordings || []).find((r) => r.path === this.selectedWavPath);
-      return rec?.document_path || "";
-    } catch {
-      return "";
-    }
-  }
   /** Load names and emails from vault folder for auto-suggest */
   async loadSuggestNames() {
     const folderPath = this.plugin.settings.participantSuggestPath;
@@ -2680,15 +2814,6 @@ ${partLines}
     }
     return names;
   }
-  /** Get document name from WAV path's meta file */
-  async getDocNameFromWav(wavPath) {
-    try {
-      const resp = await this.api(`/speakers/last-meeting?wav_path=${encodeURIComponent(wavPath)}`);
-      return "";
-    } catch {
-      return "";
-    }
-  }
   /** Use native fetch instead of Obsidian requestUrl (works offline/no-internet) */
   async api(path, options) {
     const baseUrl = this.getHttpBaseUrl();
@@ -2709,7 +2834,7 @@ ${partLines}
     return resp.json();
   }
 };
-var ConfirmModal = class extends import_obsidian4.Modal {
+var ConfirmModal = class extends import_obsidian5.Modal {
   constructor(app, title, message, onConfirm) {
     super(app);
     this.title = title;
@@ -2734,8 +2859,8 @@ var ConfirmModal = class extends import_obsidian4.Modal {
   }
 };
 
-// src/auth.ts
-var import_obsidian5 = require("obsidian");
+// plugin/src/auth.ts
+var import_obsidian6 = require("obsidian");
 var POLL_INTERVAL_MS = 1e3;
 var POLL_TIMEOUT_MS = 12e4;
 var SSOAuth = class {
@@ -2794,24 +2919,24 @@ var SSOAuth = class {
       const resp = await fetch(`${baseUrl}/auth/login-url`);
       loginData = await resp.json();
       if (!loginData.ok) {
-        new import_obsidian5.Notice("SSO login URL \uAC00\uC838\uC624\uAE30 \uC2E4\uD328");
+        new import_obsidian6.Notice("SSO login URL \uAC00\uC838\uC624\uAE30 \uC2E4\uD328");
         return false;
       }
     } catch {
-      new import_obsidian5.Notice("\uC11C\uBC84\uC5D0 \uC5F0\uACB0\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4");
+      new import_obsidian6.Notice("\uC11C\uBC84\uC5D0 \uC5F0\uACB0\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4");
       return false;
     }
     window.open(loginData.url);
     const token = await this.pollForToken(baseUrl, loginData.state);
     if (!token) {
-      new import_obsidian5.Notice("\uB85C\uADF8\uC778 \uC2DC\uAC04 \uCD08\uACFC. \uB2E4\uC2DC \uC2DC\uB3C4\uD574\uC8FC\uC138\uC694.");
+      new import_obsidian6.Notice("\uB85C\uADF8\uC778 \uC2DC\uAC04 \uCD08\uACFC. \uB2E4\uC2DC \uC2DC\uB3C4\uD574\uC8FC\uC138\uC694.");
       return false;
     }
     this.plugin.settings.ssoToken = token.token;
     this.plugin.settings.ssoUserId = token.userId;
     await this.plugin.saveSettings();
     this.plugin.reconnectBackend();
-    new import_obsidian5.Notice(`\uB85C\uADF8\uC778 \uC644\uB8CC: ${token.userId}`);
+    new import_obsidian6.Notice(`\uB85C\uADF8\uC778 \uC644\uB8CC: ${token.userId}`);
     return true;
   }
   /** Logout — clear token and notify server */
@@ -2831,7 +2956,7 @@ var SSOAuth = class {
     this.plugin.settings.ssoUserId = "";
     await this.plugin.saveSettings();
     this.plugin.reconnectBackend();
-    new import_obsidian5.Notice("\uB85C\uADF8\uC544\uC6C3\uB418\uC5C8\uC2B5\uB2C8\uB2E4.");
+    new import_obsidian6.Notice("\uB85C\uADF8\uC544\uC6C3\uB418\uC5C8\uC2B5\uB2C8\uB2E4.");
   }
   /** Poll the server for the session token after browser login */
   async pollForToken(baseUrl, state) {
@@ -2865,8 +2990,8 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-// src/main.ts
-var MeetNotePlugin = class extends import_obsidian6.Plugin {
+// plugin/src/main.ts
+var MeetNotePlugin = class extends import_obsidian7.Plugin {
   constructor() {
     super(...arguments);
     this.isRecording = false;
@@ -2926,13 +3051,13 @@ var MeetNotePlugin = class extends import_obsidian6.Plugin {
           summaryText = result.summary;
         } else if (result.reason === "no-transcript") {
         } else if (result.reason === "engine-missing" || result.engine === "none") {
-          new import_obsidian6.Notice("Claude CLI/Ollama\uAC00 \uC124\uCE58\uB418\uC5B4 \uC788\uC9C0 \uC54A\uC544 \uC694\uC57D\uC744 \uC0DD\uB7B5\uD569\uB2C8\uB2E4.", 5e3);
+          new import_obsidian7.Notice("Claude CLI/Ollama\uAC00 \uC124\uCE58\uB418\uC5B4 \uC788\uC9C0 \uC54A\uC544 \uC694\uC57D\uC744 \uC0DD\uB7B5\uD569\uB2C8\uB2E4.", 5e3);
         } else {
-          new import_obsidian6.Notice("\uC694\uC57D \uC0DD\uC131\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4. \uCF58\uC194 \uB85C\uADF8\uB97C \uD655\uC778\uD574\uC8FC\uC138\uC694.", 8e3);
+          new import_obsidian7.Notice("\uC694\uC57D \uC0DD\uC131\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4. \uCF58\uC194 \uB85C\uADF8\uB97C \uD655\uC778\uD574\uC8FC\uC138\uC694.", 8e3);
         }
       } catch (err) {
         console.error("[MeetNote] \uC694\uC57D \uC0DD\uC131 \uC2E4\uD328:", err);
-        new import_obsidian6.Notice("\uC694\uC57D \uC0DD\uC131 \uC911 \uC624\uB958\uAC00 \uBC1C\uC0DD\uD588\uC2B5\uB2C8\uB2E4.", 8e3);
+        new import_obsidian7.Notice("\uC694\uC57D \uC0DD\uC131 \uC911 \uC624\uB958\uAC00 \uBC1C\uC0DD\uD588\uC2B5\uB2C8\uB2E4.", 8e3);
       }
       const startTime = this.recordingStartTime ? new Date(this.recordingStartTime) : /* @__PURE__ */ new Date();
       const endTime = /* @__PURE__ */ new Date();
@@ -2941,7 +3066,7 @@ var MeetNotePlugin = class extends import_obsidian6.Plugin {
         try {
           const linked = await this.writer.linkRelatedMeetings();
           if (linked > 0) {
-            new import_obsidian6.Notice(`${linked}\uAC1C \uC5F0\uAD00 \uD68C\uC758\uB97C \uB9C1\uD06C\uD588\uC2B5\uB2C8\uB2E4.`);
+            new import_obsidian7.Notice(`${linked}\uAC1C \uC5F0\uAD00 \uD68C\uC758\uB97C \uB9C1\uD06C\uD588\uC2B5\uB2C8\uB2E4.`);
           }
         } catch (err) {
           console.error("[MeetNote] \uC5F0\uAD00 \uD68C\uC758 \uB9C1\uD06C \uC2E4\uD328:", err);
@@ -2957,7 +3082,7 @@ var MeetNotePlugin = class extends import_obsidian6.Plugin {
       if (this.writer.tags.length > 0) {
         parts.push(`\uD0DC\uADF8: ${this.writer.tags.slice(0, 5).map((t) => `#${t}`).join(" ")}`);
       }
-      new import_obsidian6.Notice(parts.join("\n"), 8e3);
+      new import_obsidian7.Notice(parts.join("\n"), 8e3);
       this.writer.reset();
       this.recordingStartTime = null;
     }).onStatus((status) => {
@@ -2973,14 +3098,14 @@ var MeetNotePlugin = class extends import_obsidian6.Plugin {
     }).onProgress((stage, percent) => {
       this.statusBar.setProgress(stage, percent);
     }).onError((message) => {
-      new import_obsidian6.Notice(`MeetNote \uC624\uB958: ${message}`);
+      new import_obsidian7.Notice(`MeetNote \uC624\uB958: ${message}`);
       console.error("[MeetNote]", message);
     }).onConnectionChange((connected) => {
       this.statusBar.setConnectionStatus(connected);
       if (connected) {
         console.log("[MeetNote] \uC11C\uBC84\uC5D0 \uC5F0\uACB0\uB418\uC5C8\uC2B5\uB2C8\uB2E4.");
         if (this.isRecording) {
-          new import_obsidian6.Notice(
+          new import_obsidian7.Notice(
             "\u26A0 \uC11C\uBC84 \uC7AC\uC5F0\uACB0\uB428 \u2014 \uB179\uC74C \uC138\uC158\uC774 \uC720\uC2E4\uB418\uC5C8\uC744 \uC218 \uC788\uC2B5\uB2C8\uB2E4.\n\uB77C\uC774\uBE0C \uC804\uC0AC\uB294 \uBB38\uC11C\uC5D0 \uBCF4\uC874\uB418\uC9C0\uB9CC, \uC624\uB514\uC624(WAV)\uB294 \uC190\uC2E4 \uAC00\uB2A5.\n\uC911\uC9C0 \uBC84\uD2BC\uC744 \uB20C\uB7EC \uD604\uC7AC \uC0C1\uD0DC\uB97C \uC800\uC7A5\uD558\uC138\uC694.",
             15e3
           );
@@ -2990,7 +3115,7 @@ var MeetNotePlugin = class extends import_obsidian6.Plugin {
       } else {
         console.log("[MeetNote] \uC11C\uBC84 \uC5F0\uACB0\uC774 \uB04A\uC5B4\uC84C\uC2B5\uB2C8\uB2E4.");
         if (this.isRecording) {
-          new import_obsidian6.Notice(
+          new import_obsidian7.Notice(
             "\u26A0 \uB179\uC74C \uC911 \uC11C\uBC84 \uC5F0\uACB0 \uB04A\uAE40!\n\uC624\uB514\uC624\uAC00 \uC11C\uBC84\uC5D0 \uC804\uB2EC\uB418\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.\n\uB77C\uC774\uBE0C \uC804\uC0AC\uB294 \uBB38\uC11C\uC5D0 \uACC4\uC18D \uAE30\uB85D\uB418\uC9C0\uB9CC, \uCC98\uB9AC\uC6A9 WAV\uB294 \uC720\uC2E4\uB429\uB2C8\uB2E4.\n\uC11C\uBC84 \uC0C1\uD0DC\uB97C \uD655\uC778\uD558\uC138\uC694.",
             2e4
           );
@@ -3172,22 +3297,22 @@ participants: []
   }
   async startRecording() {
     if (this.isRecording) {
-      new import_obsidian6.Notice("\uC774\uBBF8 \uB179\uC74C \uC911\uC785\uB2C8\uB2E4.");
+      new import_obsidian7.Notice("\uC774\uBBF8 \uB179\uC74C \uC911\uC785\uB2C8\uB2E4.");
       return;
     }
     if (!this.backendClient.connected) {
-      new import_obsidian6.Notice("\uBC31\uC5D4\uB4DC \uC11C\uBC84\uC5D0 \uC5F0\uACB0\uB418\uC5B4 \uC788\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.");
+      new import_obsidian7.Notice("\uBC31\uC5D4\uB4DC \uC11C\uBC84\uC5D0 \uC5F0\uACB0\uB418\uC5B4 \uC788\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.");
       return;
     }
     if (!this.settings.emailFromAddress) {
-      new import_obsidian6.Notice("MeetNote \uC124\uC815\uC5D0\uC11C \uBC1C\uC2E0\uC790 \uC774\uBA54\uC77C\uC744 \uC785\uB825\uD574\uC8FC\uC138\uC694.");
+      new import_obsidian7.Notice("MeetNote \uC124\uC815\uC5D0\uC11C \uBC1C\uC2E0\uC790 \uC774\uBA54\uC77C\uC744 \uC785\uB825\uD574\uC8FC\uC138\uC694.");
       return;
     }
     let targetFile;
     if (this.continueFromDocPath) {
       const existing = this.app.vault.getAbstractFileByPath(this.continueFromDocPath);
-      if (!existing || !(existing instanceof import_obsidian6.TFile)) {
-        new import_obsidian6.Notice("\uC774\uC5B4 \uB179\uC74C\uD560 \uBB38\uC11C\uB97C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
+      if (!existing || !(existing instanceof import_obsidian7.TFile)) {
+        new import_obsidian7.Notice("\uC774\uC5B4 \uB179\uC74C\uD560 \uBB38\uC11C\uB97C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
         this.continueFromWavPath = "";
         this.continueFromDocPath = "";
         return;
@@ -3220,7 +3345,7 @@ participants: []
         this.backendClient.sendAudioChunk(pcmData);
       },
       onError: (message) => {
-        new import_obsidian6.Notice(`\uC624\uB514\uC624 \uCEA1\uCC98 \uC624\uB958: ${message}`);
+        new import_obsidian7.Notice(`\uC624\uB514\uC624 \uCEA1\uCC98 \uC624\uB958: ${message}`);
         console.error("[MeetNote] Audio capture error:", message);
       },
       onTrackEnded: () => {
@@ -3231,7 +3356,7 @@ participants: []
             console.log("[MeetNote] Track recovered after spurious onended");
             return;
           }
-          new import_obsidian6.Notice(
+          new import_obsidian7.Notice(
             "\u26A0 \uB9C8\uC774\uD06C \uC785\uB825\uC774 \uC911\uB2E8\uB418\uC5C8\uC2B5\uB2C8\uB2E4 (\uC7A5\uCE58 \uBD84\uB9AC/\uAD8C\uD55C \uD574\uC81C).\n\uB179\uC74C\uC744 \uC790\uB3D9\uC73C\uB85C \uC815\uC9C0\uD569\uB2C8\uB2E4. \uC2DC\uC2A4\uD15C \uC124\uC815\uC5D0\uC11C \uB9C8\uC774\uD06C \uAD8C\uD55C\uC744 \uD655\uC778\uD558\uC138\uC694.",
             2e4
           );
@@ -3240,19 +3365,19 @@ participants: []
         }, 1500);
       },
       onTrackMuted: () => {
-        new import_obsidian6.Notice(
+        new import_obsidian7.Notice(
           "\u26A0 \uB9C8\uC774\uD06C\uAC00 \uC77C\uC2DC \uC74C\uC18C\uAC70\uB418\uC5C8\uC2B5\uB2C8\uB2E4. \uC785\uB825\uC774 \uBCF5\uADC0\uD560 \uB54C\uAE4C\uC9C0 \uB179\uC74C \uB0B4\uC6A9\uC774 \uBE44\uC5B4\uC788\uC2B5\uB2C8\uB2E4.",
           1e4
         );
         console.warn("[MeetNote] Microphone muted");
       },
       onTrackUnmuted: () => {
-        new import_obsidian6.Notice("\uB9C8\uC774\uD06C \uC785\uB825\uC774 \uBCF5\uADC0\uD588\uC2B5\uB2C8\uB2E4.");
+        new import_obsidian7.Notice("\uB9C8\uC774\uD06C \uC785\uB825\uC774 \uBCF5\uADC0\uD588\uC2B5\uB2C8\uB2E4.");
       },
       onSilence: (consecutive) => {
         const elapsedMs = this.getRecordedElapsedMs();
         if (elapsedMs < 35e3) {
-          new import_obsidian6.Notice(
+          new import_obsidian7.Notice(
             "\u26A0 \uB179\uC74C\uC774 \uC2DC\uC791\uB410\uC9C0\uB9CC \uB9C8\uC774\uD06C \uC785\uB825\uC774 \uAC10\uC9C0\uB418\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4 (30\uCD08\uAC04 \uBB34\uC74C).\n\uB179\uC74C\uC744 \uC790\uB3D9\uC73C\uB85C \uC815\uC9C0\uD569\uB2C8\uB2E4. \uB9C8\uC774\uD06C \uC7A5\uCE58\uC640 \uAD8C\uD55C\uC744 \uD655\uC778\uD558\uC138\uC694.",
             2e4
           );
@@ -3260,22 +3385,22 @@ participants: []
           if (this.isRecording) this.stopRecording();
           return;
         }
-        const seconds = consecutive * 5;
-        new import_obsidian6.Notice(
-          `\u26A0 \uB9C8\uC774\uD06C \uC785\uB825\uC774 ${seconds}\uCD08\uC9F8 \uAC10\uC9C0\uB418\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.
+        const seconds2 = consecutive * 5;
+        new import_obsidian7.Notice(
+          `\u26A0 \uB9C8\uC774\uD06C \uC785\uB825\uC774 ${seconds2}\uCD08\uC9F8 \uAC10\uC9C0\uB418\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.
 \uB9C8\uC774\uD06C \uC5F0\uACB0\uC744 \uD655\uC778\uD558\uC138\uC694. (\uACC4\uC18D \uBB34\uC74C\uC774\uBA74 \uB179\uC74C\uC740 \uBB34\uC74C WAV\uB85C \uC800\uC7A5\uB429\uB2C8\uB2E4)`,
           15e3
         );
-        console.warn(`[MeetNote] Silent for ${seconds}s (${consecutive} consecutive chunks)`);
+        console.warn(`[MeetNote] Silent for ${seconds2}s (${consecutive} consecutive chunks)`);
       }
     });
     const deviceId = this.settings.audioDevice || void 0;
     await this.audioCapture.start(deviceId);
-    new import_obsidian6.Notice("\uB179\uC74C\uC744 \uC2DC\uC791\uD569\uB2C8\uB2E4.");
+    new import_obsidian7.Notice("\uB179\uC74C\uC744 \uC2DC\uC791\uD569\uB2C8\uB2E4.");
   }
   async stopRecording() {
     if (!this.isRecording) {
-      new import_obsidian6.Notice("\uD604\uC7AC \uB179\uC74C \uC911\uC774 \uC544\uB2D9\uB2C8\uB2E4.");
+      new import_obsidian7.Notice("\uD604\uC7AC \uB179\uC74C \uC911\uC774 \uC544\uB2D9\uB2C8\uB2E4.");
       return;
     }
     if (this.audioCapture) {
@@ -3305,7 +3430,7 @@ participants: []
     this.recordingElapsedMs = 0;
     this.recordingSegmentStart = null;
     this.statusBar.setIdle();
-    new import_obsidian6.Notice("\uB179\uC74C \uC800\uC7A5 \uC644\uB8CC. \uC0AC\uC774\uB4DC \uD328\uB110\uC5D0\uC11C \uD6C4\uCC98\uB9AC\uB97C \uC2DC\uC791\uD558\uC138\uC694.");
+    new import_obsidian7.Notice("\uB179\uC74C \uC800\uC7A5 \uC644\uB8CC. \uC0AC\uC774\uB4DC \uD328\uB110\uC5D0\uC11C \uD6C4\uCC98\uB9AC\uB97C \uC2DC\uC791\uD558\uC138\uC694.");
     let retries = 0;
     const pollPending = setInterval(async () => {
       retries++;
@@ -3342,7 +3467,7 @@ participants: []
     this.backendClient.sendPause();
     this.statusBar.setPaused();
     this.updateRibbonIcon();
-    new import_obsidian6.Notice("\uB179\uC74C\uC774 \uC77C\uC2DC\uC911\uC9C0\uB418\uC5C8\uC2B5\uB2C8\uB2E4.");
+    new import_obsidian7.Notice("\uB179\uC74C\uC774 \uC77C\uC2DC\uC911\uC9C0\uB418\uC5C8\uC2B5\uB2C8\uB2E4.");
     const leaves = this.app.workspace.getLeavesOfType(SIDE_PANEL_VIEW_TYPE);
     for (const leaf of leaves) {
       leaf.view.render();
@@ -3358,7 +3483,7 @@ participants: []
     this.backendClient.sendResume();
     this.statusBar.resumeRecording();
     this.updateRibbonIcon();
-    new import_obsidian6.Notice("\uB179\uC74C\uC774 \uC7AC\uAC1C\uB418\uC5C8\uC2B5\uB2C8\uB2E4.");
+    new import_obsidian7.Notice("\uB179\uC74C\uC774 \uC7AC\uAC1C\uB418\uC5C8\uC2B5\uB2C8\uB2E4.");
     const leaves = this.app.workspace.getLeavesOfType(SIDE_PANEL_VIEW_TYPE);
     for (const leaf of leaves) {
       leaf.view.render();
@@ -3380,10 +3505,10 @@ participants: []
     if (!this.ribbonIconEl) return;
     if (this.isRecording) {
       this.ribbonIconEl.ariaLabel = "\uB179\uC74C \uC911\uC9C0";
-      (0, import_obsidian6.setIcon)(this.ribbonIconEl, "square");
+      (0, import_obsidian7.setIcon)(this.ribbonIconEl, "square");
     } else {
       this.ribbonIconEl.ariaLabel = "MeetNote";
-      (0, import_obsidian6.setIcon)(this.ribbonIconEl, "mic");
+      (0, import_obsidian7.setIcon)(this.ribbonIconEl, "mic");
     }
   }
   /**
@@ -3440,7 +3565,7 @@ participants: []
       });
     }
     if (meetings.length === 0) {
-      new import_obsidian6.Notice("\uBD84\uC11D\uD560 \uD68C\uC758\uB85D\uC774 \uC5C6\uC2B5\uB2C8\uB2E4.");
+      new import_obsidian7.Notice("\uBD84\uC11D\uD560 \uD68C\uC758\uB85D\uC774 \uC5C6\uC2B5\uB2C8\uB2E4.");
       return;
     }
     meetings.sort((a, b) => a.date.localeCompare(b.date));
@@ -3538,16 +3663,16 @@ participants: []
     const dashboardContent = lines.join("\n");
     const dashboardPath = "MeetNote Dashboard.md";
     const existingFile = this.app.vault.getAbstractFileByPath(dashboardPath);
-    if (existingFile instanceof import_obsidian6.TFile) {
+    if (existingFile instanceof import_obsidian7.TFile) {
       await this.app.vault.modify(existingFile, dashboardContent);
     } else {
       await this.app.vault.create(dashboardPath, dashboardContent);
     }
     const dashFile = this.app.vault.getAbstractFileByPath(dashboardPath);
-    if (dashFile instanceof import_obsidian6.TFile) {
+    if (dashFile instanceof import_obsidian7.TFile) {
       await this.app.workspace.getLeaf().openFile(dashFile);
     }
-    new import_obsidian6.Notice(`\uD68C\uC758 \uB300\uC2DC\uBCF4\uB4DC\uAC00 \uC0DD\uC131\uB418\uC5C8\uC2B5\uB2C8\uB2E4. (${totalMeetings}\uAC1C \uD68C\uC758 \uBD84\uC11D)`);
+    new import_obsidian7.Notice(`\uD68C\uC758 \uB300\uC2DC\uBCF4\uB4DC\uAC00 \uC0DD\uC131\uB418\uC5C8\uC2B5\uB2C8\uB2E4. (${totalMeetings}\uAC1C \uD68C\uC758 \uBD84\uC11D)`);
   }
   async searchMeetings() {
     const mdFiles = this.app.vault.getMarkdownFiles();
@@ -3559,27 +3684,27 @@ participants: []
       }
     }
     if (Object.keys(meetings).length === 0) {
-      new import_obsidian6.Notice("\uAC80\uC0C9\uD560 \uD68C\uC758\uB85D\uC774 \uC5C6\uC2B5\uB2C8\uB2E4.");
+      new import_obsidian7.Notice("\uAC80\uC0C9\uD560 \uD68C\uC758\uB85D\uC774 \uC5C6\uC2B5\uB2C8\uB2E4.");
       return;
     }
     try {
       const baseUrl = this.getHttpBaseUrl();
-      await (0, import_obsidian6.requestUrl)({
+      await (0, import_obsidian7.requestUrl)({
         url: `${baseUrl}/search/index`,
         method: "POST",
         contentType: "application/json",
         body: JSON.stringify({ meetings })
       });
     } catch {
-      new import_obsidian6.Notice("\uBC31\uC5D4\uB4DC \uC11C\uBC84\uC5D0 \uC5F0\uACB0\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
+      new import_obsidian7.Notice("\uBC31\uC5D4\uB4DC \uC11C\uBC84\uC5D0 \uC5F0\uACB0\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
       return;
     }
     const question = await this.promptUser("\uACFC\uAC70 \uD68C\uC758 \uAC80\uC0C9", "\uC9C8\uBB38\uC744 \uC785\uB825\uD558\uC138\uC694 (\uC608: \uC9C0\uB09C \uB2EC API \uC131\uB2A5 \uC774\uC288 \uAD00\uB828 \uB17C\uC758)");
     if (!question) return;
-    new import_obsidian6.Notice("\uAC80\uC0C9 \uC911...");
+    new import_obsidian7.Notice("\uAC80\uC0C9 \uC911...");
     try {
       const baseUrl = this.getHttpBaseUrl();
-      const resp = await (0, import_obsidian6.requestUrl)({
+      const resp = await (0, import_obsidian7.requestUrl)({
         url: `${baseUrl}/search/query`,
         method: "POST",
         contentType: "application/json",
@@ -3606,12 +3731,12 @@ participants: []
             return content + "\n\n" + answerContent;
           });
         }
-        new import_obsidian6.Notice("\uAC80\uC0C9 \uACB0\uACFC\uAC00 \uBB38\uC11C\uC5D0 \uCD94\uAC00\uB418\uC5C8\uC2B5\uB2C8\uB2E4.");
+        new import_obsidian7.Notice("\uAC80\uC0C9 \uACB0\uACFC\uAC00 \uBB38\uC11C\uC5D0 \uCD94\uAC00\uB418\uC5C8\uC2B5\uB2C8\uB2E4.");
       } else {
-        new import_obsidian6.Notice(result.error || "\uAC80\uC0C9 \uACB0\uACFC\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4.");
+        new import_obsidian7.Notice(result.error || "\uAC80\uC0C9 \uACB0\uACFC\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4.");
       }
     } catch (err) {
-      new import_obsidian6.Notice("\uAC80\uC0C9 \uC2E4\uD328: \uBC31\uC5D4\uB4DC \uC11C\uBC84 \uC624\uB958");
+      new import_obsidian7.Notice("\uAC80\uC0C9 \uC2E4\uD328: \uBC31\uC5D4\uB4DC \uC11C\uBC84 \uC624\uB958");
     }
   }
   promptUser(title, placeholder) {
@@ -3718,7 +3843,7 @@ participants: []
         const content = await this.app.vault.cachedRead(file);
         if (content.includes("## \uB179\uCDE8\uB85D") && !content.includes("(\uC694\uC57D \uC0DD\uC131 \uC911...)")) continue;
         console.log(`[MeetNote] Picking up offline results for: ${docPath}`);
-        new import_obsidian6.Notice(`\uC624\uD504\uB77C\uC778 \uCC98\uB9AC \uACB0\uACFC\uB97C \uBC18\uC601\uD569\uB2C8\uB2E4: ${rec.document_name}`);
+        new import_obsidian7.Notice(`\uC624\uD504\uB77C\uC778 \uCC98\uB9AC \uACB0\uACFC\uB97C \uBC18\uC601\uD569\uB2C8\uB2E4: ${rec.document_name}`);
         const leaves = this.app.workspace.getLeavesOfType(SIDE_PANEL_VIEW_TYPE);
         if (leaves.length > 0) {
           const panel = leaves[0].view;
@@ -3739,7 +3864,7 @@ participants: []
             });
           }
           await this.authFetch(`${baseUrl}/recordings/results/${filename}/written`, { method: "POST" });
-          new import_obsidian6.Notice(`\uC624\uD504\uB77C\uC778 \uCC98\uB9AC \uACB0\uACFC \uBC18\uC601 \uC644\uB8CC: ${rec.document_name}`);
+          new import_obsidian7.Notice(`\uC624\uD504\uB77C\uC778 \uCC98\uB9AC \uACB0\uACFC \uBC18\uC601 \uC644\uB8CC: ${rec.document_name}`);
           try {
             panel.render();
           } catch {
@@ -3807,7 +3932,7 @@ participants: []
     this.backendClient.connect();
   }
 };
-var OnboardingModal = class extends import_obsidian6.Modal {
+var OnboardingModal = class extends import_obsidian7.Modal {
   constructor(app, plugin) {
     super(app);
     this.plugin = plugin;
@@ -3884,7 +4009,7 @@ var OnboardingModal = class extends import_obsidian6.Modal {
       this.plugin.settings.participantSuggestPath = participantInput.value.trim();
       this.plugin.settings.onboardingDone = true;
       await this.plugin.saveSettings();
-      new import_obsidian6.Notice("\uC124\uC815\uC774 \uC800\uC7A5\uB418\uC5C8\uC2B5\uB2C8\uB2E4.");
+      new import_obsidian7.Notice("\uC124\uC815\uC774 \uC800\uC7A5\uB418\uC5C8\uC2B5\uB2C8\uB2E4.");
       this.close();
       this.plugin.activateSidePanel();
     });

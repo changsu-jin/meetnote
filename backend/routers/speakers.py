@@ -72,9 +72,9 @@ async def register_speaker(req: SpeakerRegisterFromFileRequest):
     if not shared.state.speaker_db:
         return {"ok": False, "message": "Speaker DB not initialised"}
 
-    embedding = shared.state.last_meeting_embeddings.get(req.speaker_label)
+    embedding = None
 
-    if embedding is None and req.wav_path:
+    if req.wav_path:
         try:
             meta_path = Path(req.wav_path).with_suffix(".meta.json")
             if meta_path.exists():
@@ -84,6 +84,8 @@ async def register_speaker(req: SpeakerRegisterFromFileRequest):
                     embedding = np.array(emb_data, dtype=np.float32)
         except Exception as exc:
             logger.warning("Failed to load embedding from meta: %s", exc)
+    else:
+        embedding = shared.state.last_meeting_embeddings.get(req.speaker_label)
 
     if embedding is None:
         return {

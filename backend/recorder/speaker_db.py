@@ -244,6 +244,8 @@ class SpeakerDB:
     def match_speakers(
         self,
         speaker_embeddings: dict[str, np.ndarray],
+        *,
+        update_history: bool = True,
     ) -> list[MatchResult]:
         """Match a set of diarization speakers against the database.
 
@@ -281,7 +283,8 @@ class SpeakerDB:
 
             if best_sim >= self._threshold and best_profile is not None:
                 used_profile_ids.add(best_profile.id)
-                best_profile.last_matched_at = datetime.now(timezone.utc).isoformat()
+                if update_history:
+                    best_profile.last_matched_at = datetime.now(timezone.utc).isoformat()
                 display_name = best_profile.name
             else:
                 best_profile = None
@@ -295,8 +298,11 @@ class SpeakerDB:
                 display_name=display_name,
             ))
 
-        if used_profile_ids:
+        if used_profile_ids and update_history:
             self._save()
+
+        if not update_history:
+            return results
 
         matched = sum(1 for r in results if r.matched_profile is not None)
         for r in results:
