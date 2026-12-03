@@ -6,9 +6,11 @@
  */
 
 import { App, TFile, Notice } from "obsidian";
+import { execFile, type ExecFileException, type ExecFileOptionsWithStringEncoding } from "child_process";
 
 const MAX_TRANSCRIPT_CHARS = 50_000;
-const SUMMARY_TIMEOUT_MS = 120_000;
+const CLAUDE_TIMEOUT_MS = 300_000;
+const OLLAMA_TIMEOUT_MS = 180_000;
 
 const SUMMARY_PROMPT = `\
 당신은 회의록 요약 전문가입니다. 아래 회의 녹취록을 분석하여 한국어로 구조화된 요약을 작성해주세요.
@@ -73,14 +75,17 @@ const SUMMARY_PROMPT = `\
 export type SummaryFailureReason =
 	| "no-transcript"     // 녹취 내용이 비어 있음 → 요약할 게 없음
 	| "engine-missing"    // Claude CLI / Ollama 둘 다 설치되어 있지 않음
-	| "generation-failed" // 엔진은 있으나 실행 실패 / 빈 출력
-	| "parse-failed";     // 출력이 예상 포맷이 아님 (4개 섹션 헤딩 없음)
+	| "generation-failed"
+	| "timeout"
+	| "empty-output"
+	| "parse-failed";
 
 export interface SummaryResult {
 	success: boolean;
 	summary: string;
 	engine: "claude" | "ollama" | "none";
 	reason?: SummaryFailureReason;
+	exitCode?: number;
 }
 
 export interface ParsedSummary {
@@ -135,51 +140,63 @@ export function parseSummaryText(raw: string): ParsedSummary {
 
 const PLACEHOLDER_RE = /\(요약 생성 중\.\.\.\)/g;
 
-/**
- * Apply a SummaryResult to the meeting MD file.
- * - On generation failure → writes "(요약 생성 실패)" / "(요약 생략)" + Notice
- * - On parse failure → writes "(요약 파싱 실패)" + Notice (raw saved to console)
- * - On success → fills the 4 sections, missing sections become "(없음)"
- */
+function getFailureReason(result: SummaryResult, parsed: ParsedSummary): SummaryFailureReason | undefined {
+	if (!result.success) {
+		return result.reason ?? (result.engine === "none" ? "engine-missing" : "generation-failed");
+	}
+	return parsed.ok ? undefined : "parse-failed";
+}
+
+function describeSummaryFailure(result: SummaryResult, reason: SummaryFailureReason): string {
+	const engine = result.engine === "ollama" ? "Ollama" : "Claude CLI";
+	switch (reason) {
+		case "no-transcript":
+			return "녹취 내용 없음";
+		case "engine-missing":
+			return "요약 생략 — AI 엔진 미설치";
+		case "timeout": {
+			const minutes = (result.engine === "ollama" ? OLLAMA_TIMEOUT_MS : CLAUDE_TIMEOUT_MS) / 60_000;
+			return `요약 시간 초과 — ${engine}가 ${minutes}분 안에 완료되지 않음`;
+		}
+		case "empty-output":
+			return `요약 생성 실패 — ${engine} 응답이 비어 있음`;
+		case "parse-failed":
+			return "요약 파싱 실패 — 요약 섹션을 찾을 수 없음";
+		case "generation-failed":
+			return result.exitCode === undefined
+				? `요약 생성 실패 — ${engine} 실행 오류`
+				: `요약 생성 실패 — ${engine} 종료 코드 ${result.exitCode}`;
+	}
+}
+
+function notifySummaryFailure(result: SummaryResult, reason: SummaryFailureReason): string {
+	const message = describeSummaryFailure(result, reason);
+	if (reason !== "no-transcript") {
+		new Notice(message, 8000);
+	}
+	return message;
+}
+
+export function showSummaryFailure(result: SummaryResult): string | undefined {
+	const reason = getFailureReason(result, parseSummaryText(result.summary));
+	return reason ? notifySummaryFailure(result, reason) : undefined;
+}
+
 export async function applySummaryToVault(
 	app: App,
 	file: TFile,
 	result: SummaryResult,
 ): Promise<{ ok: boolean; reason?: SummaryFailureReason }> {
-	if (!result.success) {
-		// reason은 summarize()가 명시적으로 넣는 것이 우선, 없으면 engine으로 추정
-		const reason: SummaryFailureReason =
-			result.reason
-				?? (result.engine === "none" ? "engine-missing" : "generation-failed");
-		const replacement =
-			reason === "no-transcript" ? "(녹취 내용 없음)"
-			: reason === "engine-missing" ? "(요약 생략 — AI 엔진 미설치)"
-			: "(요약 생성 실패)";
+	const parsed = parseSummaryText(result.summary);
+	const reason = getFailureReason(result, parsed);
+	if (reason) {
+		const message = notifySummaryFailure(result, reason);
 		try {
-			await app.vault.process(file, (c) => c.replace(PLACEHOLDER_RE, replacement));
+			await app.vault.process(file, (content) => content.replace(PLACEHOLDER_RE, `(${message})`));
 		} catch (err) {
-			console.error("[Summarizer] Failed to write fallback placeholder:", err);
-		}
-		if (reason === "no-transcript") {
-			// 녹취 내용이 없으면 사용자에게 알릴 필요 없음 — placeholder만 교체
-		} else if (reason === "engine-missing") {
-			new Notice("Claude CLI/Ollama가 설치되어 있지 않아 요약을 생략합니다.", 5000);
-		} else {
-			new Notice("요약 생성에 실패했습니다. 콘솔 로그를 확인해주세요.", 8000);
+			console.error("[Summarizer] Failed to write summary failure:", err);
 		}
 		return { ok: false, reason };
-	}
-
-	const parsed = parseSummaryText(result.summary);
-	if (!parsed.ok) {
-		console.warn("[Summarizer] Could not parse summary output. Raw text:\n", result.summary);
-		try {
-			await app.vault.process(file, (c) => c.replace(PLACEHOLDER_RE, "(요약 파싱 실패)"));
-		} catch (err) {
-			console.error("[Summarizer] Failed to write parse-failed placeholder:", err);
-		}
-		new Notice("요약 형식을 인식하지 못했습니다 (요약 파싱 실패). 콘솔 로그 확인.", 8000);
-		return { ok: false, reason: "parse-failed" as SummaryFailureReason };
 	}
 
 	try {
@@ -193,7 +210,7 @@ export async function applySummaryToVault(
 					"m",
 				);
 				const body = (val.trim() || "(없음)");
-				u = u.replace(re, `$1\n${body}\n`);
+				u = u.replace(re, (_match, heading: string) => `${heading}\n${body}\n`);
 			};
 			repl("요약", parsed.summary);
 			repl("주요 결정사항", parsed.decisions);
@@ -266,7 +283,6 @@ function getClaudePath(): string {
 }
 
 const OLLAMA_MODEL = "exaone3.5:7.8b";
-const OLLAMA_TIMEOUT_MS = 180_000;
 
 function isOllamaAvailable(): boolean {
 	try {
@@ -278,32 +294,36 @@ function isOllamaAvailable(): boolean {
 	}
 }
 
-function summarizeWithOllama(prompt: string): Promise<SummaryResult> {
+function runSummary(
+	engine: "claude" | "ollama",
+	binary: string,
+	args: string[],
+	options: ExecFileOptionsWithStringEncoding,
+): Promise<SummaryResult> {
 	return new Promise((resolve) => {
+		const fail = (reason: SummaryFailureReason, exitCode?: number) => {
+			resolve({ success: false, summary: "", engine, reason, exitCode });
+		};
 		try {
-			const { execFile } = require("child_process");
-			execFile(
-				"ollama",
-				["run", OLLAMA_MODEL, prompt],
-				{ timeout: OLLAMA_TIMEOUT_MS, maxBuffer: 10 * 1024 * 1024 },
-				(error: Error | null, stdout: string, stderr: string) => {
-					if (error) {
-						console.warn("[Summarizer] Ollama failed:", error.message);
-						resolve({ success: false, summary: "", engine: "ollama" });
-						return;
-					}
-					const output = stdout.trim();
-					if (output) {
-						console.log(`[Summarizer] Summary generated via Ollama/${OLLAMA_MODEL} (${output.length} chars).`);
-						resolve({ success: true, summary: output, engine: "ollama" });
+			execFile(binary, args, options, (error: ExecFileException | null, stdout: string) => {
+				if (error) {
+					if (error.killed && error.signal === "SIGTERM" && error.code == null) {
+						fail("timeout");
 					} else {
-						resolve({ success: false, summary: "", engine: "ollama" });
+						fail("generation-failed", typeof error.code === "number" ? error.code : undefined);
 					}
-				},
-			);
-		} catch (err) {
-			console.warn("[Summarizer] Failed to execute Ollama:", err);
-			resolve({ success: false, summary: "", engine: "none" });
+					return;
+				}
+
+				const summary = stdout.trim();
+				if (!summary) {
+					fail("empty-output");
+					return;
+				}
+				resolve({ success: true, summary, engine });
+			});
+		} catch {
+			fail("generation-failed");
 		}
 	});
 }
@@ -326,7 +346,11 @@ export async function summarize(segments: FinalSegment[]): Promise<SummaryResult
 		// 2. Try Ollama
 		if (isOllamaAvailable()) {
 			const prompt = buildPrompt(transcript);
-			return summarizeWithOllama(prompt);
+			return runSummary("ollama", "ollama", ["run", OLLAMA_MODEL, prompt], {
+				encoding: "utf8",
+				timeout: OLLAMA_TIMEOUT_MS,
+				maxBuffer: 10 * 1024 * 1024,
+			});
 		}
 
 		console.log("[Summarizer] Ollama not found — skipping summary.");
@@ -335,43 +359,19 @@ export async function summarize(segments: FinalSegment[]): Promise<SummaryResult
 
 	const prompt = buildPrompt(transcript);
 
-	return new Promise((resolve) => {
-		try {
-			const { execFile } = require("child_process");
-			const claudePath = getClaudePath();
-			const homedir = require("os").homedir();
-			const extraPaths = [
-				`${homedir}/.asdf/shims`,
-				`${homedir}/.asdf/installs/nodejs/24.2.0/bin`,
-				"/usr/local/bin",
-				"/opt/homebrew/bin",
-			];
-			const env = { ...process.env, PATH: [...extraPaths, process.env.PATH || ""].join(":") };
+	const homedir = require("os").homedir();
+	const extraPaths = [
+		`${homedir}/.asdf/shims`,
+		`${homedir}/.asdf/installs/nodejs/24.2.0/bin`,
+		"/usr/local/bin",
+		"/opt/homebrew/bin",
+	];
+	const env = { ...process.env, PATH: [...extraPaths, process.env.PATH || ""].join(":") };
 
-			const child = execFile(
-				claudePath,
-				["-p", prompt],
-				{ timeout: SUMMARY_TIMEOUT_MS, maxBuffer: 10 * 1024 * 1024, env },
-				(error: Error | null, stdout: string, stderr: string) => {
-					if (error) {
-						console.warn("[Summarizer] Claude CLI failed:", error.message);
-						resolve({ success: false, summary: "", engine: "claude" });
-						return;
-					}
-
-					const output = stdout.trim();
-					if (output) {
-						console.log(`[Summarizer] Summary generated via Claude CLI (${output.length} chars).`);
-						resolve({ success: true, summary: output, engine: "claude" });
-					} else {
-						console.warn("[Summarizer] Claude CLI returned empty output.");
-						resolve({ success: false, summary: "", engine: "claude" });
-					}
-				},
-			);
-		} catch (err) {
-			console.warn("[Summarizer] Failed to execute Claude CLI:", err);
-			resolve({ success: false, summary: "", engine: "none" });
-		}
+	return runSummary("claude", getClaudePath(), ["-p", prompt], {
+		encoding: "utf8",
+		timeout: CLAUDE_TIMEOUT_MS,
+		maxBuffer: 10 * 1024 * 1024,
+		env,
 	});
 }
