@@ -1378,12 +1378,12 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
     // processRecording finally에서 다음 항목을 자동으로 꺼내 처리한다.
     this.processingQueue = [];
     this.serverProcess = null;
-    this.selectedWavPath = "";
-    // WAV path for speaker mapping context
+    this.activeDocument = null;
+    this.documentRevision = 0;
+    this.unlinkedRecordingPath = "";
+    this.attendeeRefreshPending = false;
     this.renderedWavPath = "";
     // 현재 DOM 이 그려진 시점의 회의 — 입력 draft 주인 판정용
-    this.selectedDocName = "";
-    // Document name for display
     this.cachedNames = [];
     // Auto-suggest names from vault
     this.nameEmailMap = {};
@@ -1404,10 +1404,30 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
     return "mic";
   }
   async onOpen() {
+    this.activeDocument = this.app.workspace.getActiveFile();
+    this.registerEvent(this.app.workspace.on("file-open", (file) => {
+      if (file === this.activeDocument) return;
+      this.activeDocument = file;
+      this.documentRevision++;
+      this.unlinkedRecordingPath = "";
+      this.attendeeSection?.remove();
+      void this.refreshAttendees();
+    }));
     await this.render();
   }
   async onClose() {
     this.clearHeaderRefresh();
+    this.documentRevision++;
+    this.attendeeRefreshPending = false;
+    this.unlinkedRecordingPath = "";
+    this.attendeeSection?.remove();
+  }
+  async refreshAttendees() {
+    if (this.rendering) {
+      this.attendeeRefreshPending = true;
+      return;
+    }
+    await this.render();
   }
   clearHeaderRefresh() {
     if (this.headerRefreshInterval !== null) {
@@ -1421,10 +1441,17 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
     try {
       const draftOwner = this.renderedWavPath;
       const drafts = this.captureInputDrafts();
-      await this._doRender();
-      if (this.renderedWavPath === draftOwner) this.restoreInputDrafts(drafts);
+      const revision = this.documentRevision;
+      await this._doRender(this.activeDocument, this.unlinkedRecordingPath, revision);
+      if (revision === this.documentRevision && this.renderedWavPath === draftOwner) {
+        this.restoreInputDrafts(drafts);
+      }
     } finally {
       this.rendering = false;
+      if (this.attendeeRefreshPending) {
+        this.attendeeRefreshPending = false;
+        void this.render();
+      }
     }
   }
   /**
@@ -1483,8 +1510,8 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
       }
     }
   }
-  async _doRender() {
-    this.renderedWavPath = this.selectedWavPath;
+  async _doRender(activeFile, unlinkedPath, revision) {
+    this.renderedWavPath = "";
     const container = this.containerEl.children[1];
     container.empty();
     container.addClass("meetnote-side-panel");
@@ -1721,11 +1748,13 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
       }
     } catch (err) {
     }
+    let attendeeRecording;
     try {
       const userId = this.plugin.settings.emailFromAddress;
       const allResp = await this.api(`/recordings/all?user_id=${encodeURIComponent(userId)}`);
       const allRecs = allResp.recordings || [];
       const completed = allRecs.filter((r) => r.processed).sort((a, b) => b.created - a.created);
+      attendeeRecording = completed.find((recording) => recording.path === unlinkedPath) ?? completed.find((recording) => recording.document_path === activeFile?.path);
       if (userId) {
         try {
           const unfilteredResp = await this.api(`/recordings/all`);
@@ -1760,16 +1789,21 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
           const btnGroup = item.createDiv({ cls: "meetnote-btn-group" });
           const mapBtn = btnGroup.createEl("button", { text: "\uCC38\uC11D\uC790", cls: "meetnote-process-btn" });
           mapBtn.addEventListener("click", async () => {
-            this.selectedWavPath = rec.path;
-            this.selectedDocName = rec.document_name || rec.filename;
-            const docPath = rec.document_path || "";
-            if (docPath) {
-              const file = this.app.vault.getAbstractFileByPath(docPath);
-              if (file) {
-                await this.app.workspace.getLeaf().openFile(file);
+            this.collapsedSections.delete("speakers");
+            const file = this.app.vault.getAbstractFileByPath(rec.document_path || "");
+            if (file instanceof import_obsidian4.TFile) {
+              if (this.unlinkedRecordingPath) {
+                this.documentRevision++;
+                this.unlinkedRecordingPath = "";
+                this.attendeeSection?.remove();
               }
+              await this.app.workspace.getLeaf().openFile(file);
+            } else if (this.unlinkedRecordingPath !== rec.path) {
+              this.documentRevision++;
+              this.unlinkedRecordingPath = rec.path;
+              this.attendeeSection?.remove();
             }
-            await this.render();
+            await this.refreshAttendees();
           });
           const requeueBtn = btnGroup.createEl("button", { text: "\uC7AC\uCC98\uB9AC", cls: "meetnote-edit-btn" });
           requeueBtn.addEventListener("click", () => {
@@ -1801,226 +1835,226 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
       }
     } catch {
     }
-    if (this.selectedWavPath) {
-      try {
-        const checkResp = await this.api(`/recordings/all`);
-        const exists = (checkResp.recordings || []).some((r) => r.path === this.selectedWavPath);
-        if (!exists) {
-          this.selectedWavPath = "";
-          this.selectedDocName = "";
-        }
-      } catch {
-      }
+    if (attendeeRecording && revision === this.documentRevision) {
+      const file = attendeeRecording.document_path === activeFile?.path ? activeFile : null;
+      await this.renderAttendees(container, attendeeRecording, file, revision);
     }
-    if (this.selectedWavPath) {
-      const speakerContent = this.createCollapsibleSection(container, "speakers", "\uD68C\uC758 \uCC38\uC11D\uC790");
-      if (this.cachedNames.length === 0) {
-        this.cachedNames = await this.loadSuggestNames();
-      }
-      try {
-        {
-          if (this.selectedDocName) {
-            speakerContent.createEl("div", { text: `\u{1F4CB} ${this.selectedDocName}`, cls: "meetnote-speaker-context" });
-          }
-          const wavParam = `?wav_path=${encodeURIComponent(this.selectedWavPath)}`;
-          const lastResp = await this.api(`/speakers/last-meeting${wavParam}`);
-          const lastMeeting = lastResp;
-          const speakerInputs = [];
-          const rawEmailMap = lastMeeting.speaker_email_map || {};
-          const speakerEmailMap = {};
+    await this.renderSpeakerDirectory(container);
+  }
+  async renderAttendees(container, recording, docFile, revision) {
+    const wavPath = recording.path;
+    if (this.cachedNames.length === 0) {
+      this.cachedNames = await this.loadSuggestNames();
+    }
+    try {
+      const wavParam = `?wav_path=${encodeURIComponent(wavPath)}`;
+      const lastResp = await this.api(`/speakers/last-meeting${wavParam}`);
+      if (revision === this.documentRevision) {
+        const section = container.createDiv();
+        this.attendeeSection = section;
+        this.renderedWavPath = wavPath;
+        const speakerContent = this.createCollapsibleSection(section, "speakers", "\uD68C\uC758 \uCC38\uC11D\uC790");
+        const docName = recording.document_name || recording.filename;
+        speakerContent.createEl("div", { text: `\u{1F4CB} ${docName}`, cls: "meetnote-speaker-context" });
+        const lastMeeting = lastResp;
+        const speakerInputs = [];
+        const rawEmailMap = lastMeeting.speaker_email_map || {};
+        const speakerEmailMap = {};
+        for (const label of lastMeeting.available_labels) {
+          const name = lastMeeting.speaker_map[label] || label;
+          speakerEmailMap[name] = rawEmailMap[label] || "";
+        }
+        const emailCheckboxes = [];
+        if (lastMeeting.available_labels.length > 0) {
+          speakerContent.createEl("div", { text: "\u{1F399} \uC74C\uC131 \uC778\uC2DD", cls: "meetnote-subsection" });
           for (const label of lastMeeting.available_labels) {
-            const name = lastMeeting.speaker_map[label] || label;
-            speakerEmailMap[name] = rawEmailMap[label] || "";
-          }
-          const emailCheckboxes = [];
-          if (lastMeeting.available_labels.length > 0) {
-            speakerContent.createEl("div", { text: "\u{1F399} \uC74C\uC131 \uC778\uC2DD", cls: "meetnote-subsection" });
-            for (const label of lastMeeting.available_labels) {
-              const displayName = lastMeeting.speaker_map[label] || label;
-              const isUnregistered = displayName.startsWith("\uD654\uC790");
-              const email = speakerEmailMap[displayName] || "";
-              const row = speakerContent.createDiv({ cls: "meetnote-participant-row" });
-              const cb = row.createEl("input", { type: "checkbox", cls: "meetnote-participant-cb" });
-              if (email) {
-                cb.checked = true;
-                emailCheckboxes.push({ email, checkbox: cb });
-              } else {
-                cb.disabled = true;
-              }
-              const nameCol = row.createDiv({ cls: "meetnote-participant-name" });
-              nameCol.createEl("span", { text: displayName });
-              if (!isUnregistered) {
-                if (email) nameCol.createEl("span", { text: ` (${email})`, cls: "meetnote-speaker-email" });
-                nameCol.createEl("span", { text: " \u2713", cls: "meetnote-matched" });
-              }
-              const actionCol = row.createDiv({ cls: "meetnote-participant-action" });
-              const inputWrapper = actionCol.createDiv({ cls: "meetnote-input-wrapper" });
-              const nameInput = inputWrapper.createEl("input", { type: "text", placeholder: isUnregistered ? "\uC774\uB984 \uC785\uB825" : "\uBCC0\uACBD\uD560 \uC774\uB984", cls: "meetnote-speaker-input" });
-              const emailInput = actionCol.createEl("input", { type: "text", placeholder: "\uC774\uBA54\uC77C", cls: "meetnote-speaker-input" });
-              if (!isUnregistered) {
-                nameInput.style.display = "none";
-                emailInput.style.display = "none";
-                const editBtn = actionCol.createEl("button", { text: "\uC218\uC815", cls: "meetnote-edit-btn" });
-                editBtn.addEventListener("click", () => {
-                  nameInput.style.display = "";
-                  emailInput.style.display = "";
-                  editBtn.style.display = "none";
-                  speakerInputs.push({ label, currentName: displayName, nameInput, emailInput });
-                  this.addAutoSuggest(inputWrapper, nameInput, emailInput);
-                });
-              } else {
+            const displayName = lastMeeting.speaker_map[label] || label;
+            const isUnregistered = displayName.startsWith("\uD654\uC790");
+            const email = speakerEmailMap[displayName] || "";
+            const row = speakerContent.createDiv({ cls: "meetnote-participant-row" });
+            const cb = row.createEl("input", { type: "checkbox", cls: "meetnote-participant-cb" });
+            if (email) {
+              cb.checked = true;
+              emailCheckboxes.push({ email, checkbox: cb });
+            } else {
+              cb.disabled = true;
+            }
+            const nameCol = row.createDiv({ cls: "meetnote-participant-name" });
+            nameCol.createEl("span", { text: displayName });
+            if (!isUnregistered) {
+              if (email) nameCol.createEl("span", { text: ` (${email})`, cls: "meetnote-speaker-email" });
+              nameCol.createEl("span", { text: " \u2713", cls: "meetnote-matched" });
+            }
+            const actionCol = row.createDiv({ cls: "meetnote-participant-action" });
+            const inputWrapper = actionCol.createDiv({ cls: "meetnote-input-wrapper" });
+            const nameInput = inputWrapper.createEl("input", { type: "text", placeholder: isUnregistered ? "\uC774\uB984 \uC785\uB825" : "\uBCC0\uACBD\uD560 \uC774\uB984", cls: "meetnote-speaker-input" });
+            const emailInput = actionCol.createEl("input", { type: "text", placeholder: "\uC774\uBA54\uC77C", cls: "meetnote-speaker-input" });
+            if (!isUnregistered) {
+              nameInput.style.display = "none";
+              emailInput.style.display = "none";
+              const editBtn = actionCol.createEl("button", { text: "\uC218\uC815", cls: "meetnote-edit-btn" });
+              editBtn.addEventListener("click", () => {
+                nameInput.style.display = "";
+                emailInput.style.display = "";
+                editBtn.style.display = "none";
                 speakerInputs.push({ label, currentName: displayName, nameInput, emailInput });
                 this.addAutoSuggest(inputWrapper, nameInput, emailInput);
-              }
-            }
-          }
-          if (lastMeeting.available_labels.length > 0) {
-            const btnRow = speakerContent.createDiv({ cls: "meetnote-batch-register" });
-            const batchBtn = btnRow.createEl("button", { text: "\uC74C\uC131 \uCC38\uC11D\uC790 \uC800\uC7A5", cls: "meetnote-register-btn meetnote-batch-btn" });
-            batchBtn.addEventListener("click", async () => {
-              const emptyInputs = speakerInputs.filter(
-                (s) => s.currentName.startsWith("\uD654\uC790") && !s.nameInput.value.trim()
-              );
-              if (emptyInputs.length > 0) {
-                const names = emptyInputs.map((s) => s.currentName).join(", ");
-                new import_obsidian4.Notice(`${names}\uC758 \uC774\uB984\uC744 \uC785\uB825\uD574\uC8FC\uC138\uC694.`);
-                emptyInputs[0].nameInput.focus();
-                return;
-              }
-              const wavPath = lastMeeting.wav_path || this.selectedWavPath || "";
-              let count = 0;
-              for (const { label, currentName, nameInput, emailInput } of speakerInputs) {
-                const newName = nameInput.value.trim();
-                if (!newName || newName === currentName) continue;
-                try {
-                  if (currentName.startsWith("\uD654\uC790")) {
-                    await this.api("/speakers/register", { method: "POST", body: { speaker_label: label, name: newName, email: emailInput.value.trim(), wav_path: wavPath } });
-                  } else {
-                    await this.api("/speakers/reassign", { method: "POST", body: { wav_path: wavPath, speaker_label: label, old_name: currentName, new_name: newName, new_email: emailInput.value.trim() } });
-                  }
-                  count++;
-                } catch {
-                }
-              }
-              if (count > 0) {
-                await this.sweepSpeakerLabelsInDocument(speakerInputs);
-                await this.updateDocumentParticipants();
-                new import_obsidian4.Notice(`${count}\uBA85 \uCC98\uB9AC \uC644\uB8CC!`);
-                await this.render();
-              } else {
-                new import_obsidian4.Notice("\uBCC0\uACBD\uD560 \uC774\uB984\uC744 \uC785\uB825\uD558\uC138\uC694.");
-              }
-            });
-          }
-          speakerContent.createEl("div", { text: "\u{1F464} \uC218\uB3D9 \uCD94\uAC00", cls: "meetnote-subsection" });
-          try {
-            const manualResp = await this.api(`/participants/manual?wav_path=${encodeURIComponent(this.selectedWavPath)}`);
-            const manualList = manualResp.participants || [];
-            for (const p of manualList) {
-              const row = speakerContent.createDiv({ cls: "meetnote-participant-row" });
-              const cb = row.createEl("input", { type: "checkbox", cls: "meetnote-participant-cb" });
-              if (p.email) {
-                cb.checked = true;
-                emailCheckboxes.push({ email: p.email, checkbox: cb });
-              } else {
-                cb.disabled = true;
-              }
-              const nameCol = row.createDiv({ cls: "meetnote-participant-name" });
-              nameCol.createEl("span", { text: p.name });
-              if (p.email) nameCol.createEl("span", { text: ` (${p.email})`, cls: "meetnote-speaker-email" });
-              const actionCol = row.createDiv({ cls: "meetnote-participant-action" });
-              const removeBtn = actionCol.createEl("button", { text: "\uC0AD\uC81C", cls: "meetnote-delete-btn" });
-              removeBtn.addEventListener("click", async () => {
-                await this.api("/participants/remove", { method: "POST", body: { wav_path: this.selectedWavPath, name: p.name } });
-                await this.updateDocumentParticipants();
-                new import_obsidian4.Notice(`${p.name} \uC81C\uAC70\uB428`);
-                await this.render();
               });
-            }
-          } catch {
-          }
-          const addBtnRow = speakerContent.createDiv({ cls: "meetnote-batch-register" });
-          const addWrapper = addBtnRow.createDiv({ cls: "meetnote-input-wrapper" });
-          const addInput = addWrapper.createEl("input", { type: "text", placeholder: "\uC774\uB984 \uC785\uB825", cls: "meetnote-speaker-input" });
-          const addEmailInput = addBtnRow.createEl("input", { type: "text", placeholder: "\uC774\uBA54\uC77C", cls: "meetnote-speaker-input" });
-          this.addAutoSuggest(addWrapper, addInput, addEmailInput);
-          const addBtn = addBtnRow.createEl("button", { text: "\uCD94\uAC00", cls: "meetnote-register-btn meetnote-batch-btn" });
-          addBtn.addEventListener("click", async () => {
-            const name = addInput.value.trim();
-            if (!name) {
-              new import_obsidian4.Notice("\uC774\uB984\uC744 \uC785\uB825\uD558\uC138\uC694.");
-              return;
-            }
-            const resp = await this.api("/participants/add", { method: "POST", body: { wav_path: this.selectedWavPath, name, email: addEmailInput.value.trim() } });
-            if (resp.ok) {
-              await this.updateDocumentParticipants();
-              new import_obsidian4.Notice(`${name} \uCD94\uAC00\uB428`);
-              await this.render();
             } else {
-              new import_obsidian4.Notice(resp.message || "\uCD94\uAC00 \uC2E4\uD328");
+              speakerInputs.push({ label, currentName: displayName, nameInput, emailInput });
+              this.addAutoSuggest(inputWrapper, nameInput, emailInput);
             }
-          });
-          if (emailCheckboxes.length > 0) {
-            const emailBtnRow = speakerContent.createDiv({ cls: "meetnote-batch-register" });
-            const emailBtn = emailBtnRow.createEl("button", { text: "\u{1F4E7} \uC120\uD0DD\uD55C \uCC38\uC11D\uC790\uC5D0\uAC8C \uD68C\uC758\uB85D \uC804\uC1A1", cls: "meetnote-register-btn meetnote-batch-btn" });
-            emailBtn.addEventListener("click", async () => {
-              const selected = emailCheckboxes.filter((c) => c.checkbox.checked).map((c) => c.email);
-              if (selected.length === 0) {
-                new import_obsidian4.Notice("\uC804\uC1A1\uD560 \uCC38\uC11D\uC790\uB97C \uC120\uD0DD\uD558\uC138\uC694.");
-                return;
-              }
-              const fromAddress = this.plugin.settings.emailFromAddress;
-              if (!fromAddress) {
-                new import_obsidian4.Notice("\uC124\uC815\uC5D0\uC11C \uBC1C\uC2E0\uC790 \uC774\uBA54\uC77C\uC744 \uC785\uB825\uD558\uC138\uC694.");
-                return;
-              }
-              const docPath = await this.getSelectedDocPath();
-              if (!docPath) {
-                new import_obsidian4.Notice("\uBB38\uC11C \uACBD\uB85C\uB97C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
-                return;
-              }
-              const file = this.app.vault.getAbstractFileByPath(docPath);
-              if (!file) {
-                new import_obsidian4.Notice("\uBB38\uC11C\uB97C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
-                return;
-              }
-              const content = await this.app.vault.read(file);
-              const meetnoteMatch = content.match(/<!-- meetnote-start -->\s*\n([\s\S]*?)(?=## 녹취록|<!-- meetnote-end -->)/);
-              const emailBody = meetnoteMatch ? meetnoteMatch[1].trim() : content.slice(0, 3e3);
-              const docName = file.basename;
-              emailBtn.setText("\uC804\uC1A1 \uC911...");
-              emailBtn.setAttribute("disabled", "true");
-              try {
-                const vaultBasePath = this.app.vault.adapter?.basePath || "";
-                const vaultFilePath = vaultBasePath ? `${vaultBasePath}/${docPath}` : "";
-                const resp = await this.api("/email/send", {
-                  method: "POST",
-                  body: {
-                    recipients: selected,
-                    from_address: fromAddress,
-                    subject: `[MeetNote] ${docName}`,
-                    body: emailBody,
-                    vault_file_path: vaultFilePath,
-                    include_gitlab_link: this.plugin.settings.gitlabLinkEnabled
-                  }
-                });
-                if (resp.ok) {
-                  new import_obsidian4.Notice(`${resp.sent.length}\uBA85\uC5D0\uAC8C \uC804\uC1A1 \uC644\uB8CC!`);
-                } else {
-                  new import_obsidian4.Notice(`\uC804\uC1A1 \uC2E4\uD328: ${resp.failed?.length || 0}\uBA85`);
-                }
-              } catch {
-                new import_obsidian4.Notice("\uC804\uC1A1 \uC2E4\uD328: \uC11C\uBC84 \uC624\uB958");
-              } finally {
-                emailBtn.setText("\u{1F4E7} \uC120\uD0DD\uD55C \uCC38\uC11D\uC790\uC5D0\uAC8C \uD68C\uC758\uB85D \uC804\uC1A1");
-                emailBtn.removeAttribute("disabled");
-              }
-            });
           }
         }
-      } catch (err) {
+        if (lastMeeting.available_labels.length > 0) {
+          const btnRow = speakerContent.createDiv({ cls: "meetnote-batch-register" });
+          const batchBtn = btnRow.createEl("button", { text: "\uC74C\uC131 \uCC38\uC11D\uC790 \uC800\uC7A5", cls: "meetnote-register-btn meetnote-batch-btn" });
+          batchBtn.addEventListener("click", async () => {
+            const emptyInputs = speakerInputs.filter(
+              (s) => s.currentName.startsWith("\uD654\uC790") && !s.nameInput.value.trim()
+            );
+            if (emptyInputs.length > 0) {
+              const names = emptyInputs.map((s) => s.currentName).join(", ");
+              new import_obsidian4.Notice(`${names}\uC758 \uC774\uB984\uC744 \uC785\uB825\uD574\uC8FC\uC138\uC694.`);
+              emptyInputs[0].nameInput.focus();
+              return;
+            }
+            const edits = speakerInputs.map(({ label, currentName, nameInput, emailInput }) => ({
+              label,
+              currentName,
+              newName: nameInput.value.trim(),
+              email: emailInput.value.trim()
+            }));
+            let count = 0;
+            for (const { label, currentName, newName, email } of edits) {
+              if (!newName || newName === currentName) continue;
+              try {
+                if (currentName.startsWith("\uD654\uC790")) {
+                  await this.api("/speakers/register", { method: "POST", body: { speaker_label: label, name: newName, email, wav_path: wavPath } });
+                } else {
+                  await this.api("/speakers/reassign", { method: "POST", body: { wav_path: wavPath, speaker_label: label, old_name: currentName, new_name: newName, new_email: email } });
+                }
+                count++;
+              } catch {
+              }
+            }
+            if (count > 0) {
+              await this.sweepSpeakerLabelsInDocument(docFile, edits);
+              await this.updateDocumentParticipants(docFile, wavPath);
+              new import_obsidian4.Notice(`${count}\uBA85 \uCC98\uB9AC \uC644\uB8CC!`);
+              await this.refreshAttendees();
+            } else {
+              new import_obsidian4.Notice("\uBCC0\uACBD\uD560 \uC774\uB984\uC744 \uC785\uB825\uD558\uC138\uC694.");
+            }
+          });
+        }
+        speakerContent.createEl("div", { text: "\u{1F464} \uC218\uB3D9 \uCD94\uAC00", cls: "meetnote-subsection" });
+        try {
+          const manualResp = await this.api(`/participants/manual?wav_path=${encodeURIComponent(wavPath)}`);
+          const manualList = manualResp.participants || [];
+          for (const p of manualList) {
+            const row = speakerContent.createDiv({ cls: "meetnote-participant-row" });
+            const cb = row.createEl("input", { type: "checkbox", cls: "meetnote-participant-cb" });
+            if (p.email) {
+              cb.checked = true;
+              emailCheckboxes.push({ email: p.email, checkbox: cb });
+            } else {
+              cb.disabled = true;
+            }
+            const nameCol = row.createDiv({ cls: "meetnote-participant-name" });
+            nameCol.createEl("span", { text: p.name });
+            if (p.email) nameCol.createEl("span", { text: ` (${p.email})`, cls: "meetnote-speaker-email" });
+            const actionCol = row.createDiv({ cls: "meetnote-participant-action" });
+            const removeBtn = actionCol.createEl("button", { text: "\uC0AD\uC81C", cls: "meetnote-delete-btn" });
+            removeBtn.addEventListener("click", async () => {
+              await this.api("/participants/remove", { method: "POST", body: { wav_path: wavPath, name: p.name } });
+              await this.updateDocumentParticipants(docFile, wavPath);
+              new import_obsidian4.Notice(`${p.name} \uC81C\uAC70\uB428`);
+              await this.refreshAttendees();
+            });
+          }
+        } catch {
+        }
+        const addBtnRow = speakerContent.createDiv({ cls: "meetnote-batch-register" });
+        const addWrapper = addBtnRow.createDiv({ cls: "meetnote-input-wrapper" });
+        const addInput = addWrapper.createEl("input", { type: "text", placeholder: "\uC774\uB984 \uC785\uB825", cls: "meetnote-speaker-input" });
+        const addEmailInput = addBtnRow.createEl("input", { type: "text", placeholder: "\uC774\uBA54\uC77C", cls: "meetnote-speaker-input" });
+        this.addAutoSuggest(addWrapper, addInput, addEmailInput);
+        const addBtn = addBtnRow.createEl("button", { text: "\uCD94\uAC00", cls: "meetnote-register-btn meetnote-batch-btn" });
+        addBtn.addEventListener("click", async () => {
+          const name = addInput.value.trim();
+          if (!name) {
+            new import_obsidian4.Notice("\uC774\uB984\uC744 \uC785\uB825\uD558\uC138\uC694.");
+            return;
+          }
+          const resp = await this.api("/participants/add", { method: "POST", body: { wav_path: wavPath, name, email: addEmailInput.value.trim() } });
+          if (resp.ok) {
+            addInput.value = "";
+            addEmailInput.value = "";
+            await this.updateDocumentParticipants(docFile, wavPath);
+            new import_obsidian4.Notice(`${name} \uCD94\uAC00\uB428`);
+            await this.refreshAttendees();
+          } else {
+            new import_obsidian4.Notice(resp.message || "\uCD94\uAC00 \uC2E4\uD328");
+          }
+        });
+        if (emailCheckboxes.length > 0) {
+          const emailBtnRow = speakerContent.createDiv({ cls: "meetnote-batch-register" });
+          const emailBtn = emailBtnRow.createEl("button", { text: "\u{1F4E7} \uC120\uD0DD\uD55C \uCC38\uC11D\uC790\uC5D0\uAC8C \uD68C\uC758\uB85D \uC804\uC1A1", cls: "meetnote-register-btn meetnote-batch-btn" });
+          emailBtn.addEventListener("click", async () => {
+            const selected = emailCheckboxes.filter((c) => c.checkbox.checked).map((c) => c.email);
+            if (selected.length === 0) {
+              new import_obsidian4.Notice("\uC804\uC1A1\uD560 \uCC38\uC11D\uC790\uB97C \uC120\uD0DD\uD558\uC138\uC694.");
+              return;
+            }
+            const fromAddress = this.plugin.settings.emailFromAddress;
+            if (!fromAddress) {
+              new import_obsidian4.Notice("\uC124\uC815\uC5D0\uC11C \uBC1C\uC2E0\uC790 \uC774\uBA54\uC77C\uC744 \uC785\uB825\uD558\uC138\uC694.");
+              return;
+            }
+            if (!docFile) {
+              new import_obsidian4.Notice("\uBB38\uC11C \uACBD\uB85C\uB97C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
+              return;
+            }
+            const docPath = docFile.path;
+            const content = await this.app.vault.read(docFile);
+            const meetnoteMatch = content.match(/<!-- meetnote-start -->\s*\n([\s\S]*?)(?=## 녹취록|<!-- meetnote-end -->)/);
+            const emailBody = meetnoteMatch ? meetnoteMatch[1].trim() : content.slice(0, 3e3);
+            const docName2 = docFile.basename;
+            emailBtn.setText("\uC804\uC1A1 \uC911...");
+            emailBtn.setAttribute("disabled", "true");
+            try {
+              const vaultBasePath = this.app.vault.adapter?.basePath || "";
+              const vaultFilePath = vaultBasePath ? `${vaultBasePath}/${docPath}` : "";
+              const resp = await this.api("/email/send", {
+                method: "POST",
+                body: {
+                  recipients: selected,
+                  from_address: fromAddress,
+                  subject: `[MeetNote] ${docName2}`,
+                  body: emailBody,
+                  vault_file_path: vaultFilePath,
+                  include_gitlab_link: this.plugin.settings.gitlabLinkEnabled
+                }
+              });
+              if (resp.ok) {
+                new import_obsidian4.Notice(`${resp.sent.length}\uBA85\uC5D0\uAC8C \uC804\uC1A1 \uC644\uB8CC!`);
+              } else {
+                new import_obsidian4.Notice(`\uC804\uC1A1 \uC2E4\uD328: ${resp.failed?.length || 0}\uBA85`);
+              }
+            } catch {
+              new import_obsidian4.Notice("\uC804\uC1A1 \uC2E4\uD328: \uC11C\uBC84 \uC624\uB958");
+            } finally {
+              emailBtn.setText("\u{1F4E7} \uC120\uD0DD\uD55C \uCC38\uC11D\uC790\uC5D0\uAC8C \uD68C\uC758\uB85D \uC804\uC1A1");
+              emailBtn.removeAttribute("disabled");
+            }
+          });
+        }
       }
+    } catch (err) {
     }
+  }
+  async renderSpeakerDirectory(container) {
     try {
       const allSpeakersResp = await this.api("/speakers");
       const allDbSpeakers = allSpeakersResp || [];
@@ -2146,13 +2180,13 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
     });
     return content;
   }
-  async processRecording(rec, btn) {
+  async processRecording(rec, btn, revision = this.documentRevision) {
     if (this.processingQueue.some((q) => q.path === rec.path)) {
       new import_obsidian4.Notice("\uC774\uBBF8 \uB300\uAE30\uC5F4\uC5D0 \uC788\uC2B5\uB2C8\uB2E4.");
       return;
     }
     if (this.processing) {
-      this.processingQueue.push(rec);
+      this.processingQueue.push({ ...rec, documentRevision: revision });
       new import_obsidian4.Notice(
         `\uB300\uAE30\uC5F4 \uCD94\uAC00: ${rec.document_name || rec.filename} (${this.processingQueue.length}\uBC88\uC9F8)`
       );
@@ -2249,15 +2283,15 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
             } catch (err) {
               console.error("[MeetNote] Related meetings link failed:", err);
             }
-            await this.app.workspace.getLeaf().openFile(file);
+            if (revision === this.documentRevision) {
+              await this.app.workspace.getLeaf().openFile(file);
+            }
           }
         }
         const parts = [`\uCC98\uB9AC \uC644\uB8CC! (${elapsedStr})`, `${resp.segments}\uAC1C \uC138\uADF8\uBA3C\uD2B8`];
         if (hasSummary) parts.push("\uC694\uC57D \uD3EC\uD568");
         if (linkedCount > 0) parts.push(`${linkedCount}\uAC1C \uC5F0\uAD00 \uD68C\uC758 \uB9C1\uD06C`);
         new import_obsidian4.Notice(parts.join("\n"), 8e3);
-        this.selectedWavPath = rec.path;
-        this.selectedDocName = rec.document_name || rec.filename;
       } else {
         new import_obsidian4.Notice(`\uCC98\uB9AC \uC2E4\uD328: ${resp.message}`, 1e4);
       }
@@ -2268,10 +2302,10 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
       this.plugin.statusBar.setIdle();
       this.processing = false;
       this.processingDocName = "";
-      await this.render();
+      await this.refreshAttendees();
       if (this.processingQueue.length > 0) {
         const nextRec = this.processingQueue.shift();
-        void this.processRecording(nextRec, document.createElement("button"));
+        void this.processRecording(nextRec, document.createElement("button"), nextRec.documentRevision);
       }
     }
   }
@@ -2502,21 +2536,17 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
    * DB 매칭 결과로 meta에 이미 실명이 들어간 경우 old==new → skip되어 문서의
    * "화자N"이 그대로 남는다. 이를 플러그인에서 직접 보정.
    */
-  async sweepSpeakerLabelsInDocument(speakerInputs) {
-    const docPath = await this.getSelectedDocPath();
-    if (!docPath) return;
-    const file = this.app.vault.getAbstractFileByPath(docPath);
-    if (!file) return;
+  async sweepSpeakerLabelsInDocument(file, edits) {
+    if (!file || this.app.vault.getAbstractFileByPath(file.path) !== file) return;
     try {
       await this.app.vault.process(file, (content) => {
         let updated = content;
         const labelToName = /* @__PURE__ */ new Map();
-        speakerInputs.forEach((s, idx) => {
-          const newName = s.nameInput.value.trim();
+        edits.forEach(({ label, currentName, newName }, idx) => {
           if (!newName) return;
           labelToName.set(`\uD654\uC790${idx + 1}`, newName);
-          labelToName.set(s.label, newName);
-          labelToName.set(s.currentName, newName);
+          labelToName.set(label, newName);
+          labelToName.set(currentName, newName);
         });
         for (const [pat, name] of labelToName) {
           if (pat === name) continue;
@@ -2531,18 +2561,16 @@ var MeetNoteSidePanel = class extends import_obsidian4.ItemView {
     }
   }
   /** Update document's participants list from meta (auto + manual) */
-  async updateDocumentParticipants() {
-    const docPath = await this.getSelectedDocPath();
-    if (!docPath) return;
-    const file = this.app.vault.getAbstractFileByPath(docPath);
+  async updateDocumentParticipants(file, wavPath) {
     if (!file) return;
     try {
-      const wavParam = `?wav_path=${encodeURIComponent(this.selectedWavPath)}`;
+      const wavParam = `?wav_path=${encodeURIComponent(wavPath)}`;
       const lastResp = await this.api(`/speakers/last-meeting${wavParam}`);
       const autoNames = Object.values(lastResp.speaker_map || {});
-      const manualResp = await this.api(`/participants/manual?wav_path=${encodeURIComponent(this.selectedWavPath)}`);
+      const manualResp = await this.api(`/participants/manual?wav_path=${encodeURIComponent(wavPath)}`);
       const manualNames = (manualResp.participants || []).map((p) => p.name);
       const allParticipants = [.../* @__PURE__ */ new Set([...autoNames, ...manualNames])];
+      if (this.app.vault.getAbstractFileByPath(file.path) !== file) return;
       await this.app.vault.process(file, (content) => {
         const fmMatch = content.match(/^(---\n[\s\S]*?\n---)/);
         if (!fmMatch) return content;
@@ -2626,38 +2654,6 @@ ${partLines}
         suggestList.style.display = "none";
       }, 200);
     });
-  }
-  /** Replace speaker names in the linked document */
-  async updateDocumentSpeakers(replacements) {
-    const docPath = await this.getSelectedDocPath();
-    if (!docPath) return;
-    const file = this.app.vault.getAbstractFileByPath(docPath);
-    if (!file) return;
-    try {
-      await this.app.vault.process(file, (content) => {
-        let updated = content;
-        for (const { from, to } of replacements) {
-          updated = updated.replace(new RegExp(`\\*\\*${from}\\*\\*`, "g"), `**${to}**`);
-          updated = updated.replace(new RegExp(`> ${from} `, "g"), `> ${to} `);
-          updated = updated.replace(new RegExp(`${from}(,|\\s|\\()`, "g"), `${to}$1`);
-        }
-        return updated;
-      });
-    } catch (err) {
-      console.error("[MeetNote] Failed to update document speakers:", err);
-    }
-  }
-  /** Get document path for the selected recording */
-  async getSelectedDocPath() {
-    if (!this.selectedWavPath) return "";
-    try {
-      const resp = await this.api(`/speakers/last-meeting?wav_path=${encodeURIComponent(this.selectedWavPath)}`);
-      const allResp = await this.api(`/recordings/all?user_id=${encodeURIComponent(this.plugin.settings.emailFromAddress)}`);
-      const rec = (allResp.recordings || []).find((r) => r.path === this.selectedWavPath);
-      return rec?.document_path || "";
-    } catch {
-      return "";
-    }
   }
   /** Load names and emails from vault folder for auto-suggest */
   async loadSuggestNames() {
